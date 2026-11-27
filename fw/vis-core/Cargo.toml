@@ -1,0 +1,6 @@
+[package]
+name = "vis-core"
+description = "Shared no_std logic for cmf-watch-menu-visibility stub and UI"
+edition.workspace = true
+license.workspace = true
+version.workspace = true

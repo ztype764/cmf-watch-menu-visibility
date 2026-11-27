@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+members = ["vis-core", "vis-stub", "vis-ui"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+version = "0.1.0"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1

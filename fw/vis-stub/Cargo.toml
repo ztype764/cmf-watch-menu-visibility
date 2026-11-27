@@ -1,0 +1,14 @@
+[package]
+name = "vis-stub"
+description = "Minimal stub appended to stock app.bin: Menu visibility hook in view 0x12 and view 0xF1 loader"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+vis-core = { path = "../vis-core" }
+
+[[bin]]
+name = "vis-stub"
+test = false
+bench = false
