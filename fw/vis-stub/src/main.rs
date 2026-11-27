@@ -6,7 +6,7 @@ mod ble;
 mod view;
 
 use core::ffi::c_void;
-use vis_core::layout::{stub_ram, StubRam, STUB_MAGIC, STUB_VERSION};
+use vis_core::layout::{stub_ram, vis_ram, StubRam, VisRam, STUB_MAGIC, STUB_VERSION};
 
 #[repr(C)]
 pub struct StubHeader {
@@ -48,7 +48,9 @@ unsafe extern "C" fn wp2_boot() {
 extern "C" fn wp2_boot_c() {
     let ram = stub_ram();
     unsafe { core::ptr::write_bytes(ram as *mut StubRam, 0, 1) };
-    ram.magic = STUB_MAGIC;
+    let vram = vis_ram();
+    unsafe { core::ptr::write_bytes(vram as *mut VisRam, 0, 1) };
+    vram.magic = STUB_MAGIC;
 }
 
 #[panic_handler]

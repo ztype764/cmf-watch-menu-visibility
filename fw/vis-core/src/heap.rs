@@ -13,7 +13,7 @@ pub fn fits(free: u32, blocks: impl IntoIterator<Item = u32>, size: u32, align: 
 mod target {
     use super::*;
     use crate::{
-        layout::stub_ram,
+        layout::vis_ram,
         stock::{UI_MEM_ALIGNED_ALLOC, UI_MEM_FREE},
     };
     use core::arch::asm;
@@ -39,7 +39,7 @@ mod target {
     }
 
     pub fn alloc(ty: u32, size: u32, align: u32) -> *mut u8 {
-        let limit = stub_ram().alloc_limit;
+        let limit = vis_ram().alloc_limit;
         if limit != 0 && size > limit {
             return core::ptr::null_mut();
         }

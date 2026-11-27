@@ -82,7 +82,7 @@ pub extern "C" fn wp2_applist_layout(view: *mut u8) -> i32 {
 }
 
 fn ensure_stock_mask() {
-    let ram = vis_core::layout::stub_ram();
+    let ram = vis_core::layout::vis_ram();
     if ram.stock_mask_ready != 0 {
         return;
     }
@@ -174,7 +174,7 @@ extern "C" fn fisheye(e: *mut u8) {
 }
 
 fn stock_hidden(index: u32) -> bool {
-    let ram = vis_core::layout::stub_ram();
+    let ram = vis_core::layout::vis_ram();
     index < ROWS as u32 && ram.stock_hidden_mask & (1u32 << index) != 0
 }
 

@@ -84,6 +84,7 @@ class Session:
     def __init__(self):
         self.gatt = None
         self.key = None
+        self.authkey = None
         self.frames = asyncio.Queue()
         self.shell = asyncio.Queue()
         self.parser = Parser()
@@ -175,6 +176,7 @@ class Session:
                 auth, nonce = await self._bind(secret)
             except Rebind:
                 continue
+            self.authkey = auth
             self.key = session_key(nonce, auth)
             await self.request(SYSTEM, 0x804D, b"\xa5", 0x0004)
             try:

@@ -1,0 +1,527 @@
+"""Build merged firmware by overlaying Menu Visibility onto a git ref of cmf-watch-sdk."""
+
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+from . import firmware, package, paths
+
+SDK_REPO_URL = "https://github.com/fmctools/cmf-watch-sdk"
+OVERLAY_VIS_RS = paths.ROOT / "fw" / "vis-overlay" / "vis.rs"
+
+_APPLIST_OLD = """\
+pub extern "C" fn wp2_applist_layout(view: *mut u8) -> i32 {
+    let rc = stock!(STOCK_LAYOUT, fn(*mut u8) -> i32)(view);
+    if rc == 0 {
+        unsafe { add_row(*(view.add(0x14) as *const *mut u8)) };
+    }
+    rc
+}"""
+
+_APPLIST_NEW = """\
+pub extern "C" fn wp2_applist_layout(view: *mut u8) -> i32 {
+    let rc = stock!(STOCK_LAYOUT, fn(*mut u8) -> i32)(view);
+    if rc == 0 {
+        crate::vis::ensure_stock_mask();
+        unsafe { add_row(*(view.add(0x14) as *const *mut u8)) };
+    }
+    rc
+}"""
+
+_APPLIST_LABEL_OLD = 'static LABEL: TextRec = TextRec { text: b"Custom Apps\\0".as_ptr(), zero: 0 };'
+_APPLIST_LABEL_NEW = (
+    'static LABEL: TextRec = TextRec { text: b"Custom Apps\\0".as_ptr(), zero: 0 };\n'
+    'static VIS_LABEL: TextRec = TextRec { text: b"Menu visibility\\0".as_ptr(), zero: 0 };'
+)
+
+_APPLIST_CHAIN_OLD = """\
+    let mut prev = row;
+    for i in 0..ROWS as i32 {
+        let r = get_child(cont, i);
+        align_to(r, prev, OUT_BOTTOM_LEFT, 0, 8);
+        prev = r;
+    }
+    add_cb(cont, fisheye, SCROLL, row);
+    stock!(EVENT_SEND, fn(Obj, u32, *mut u8) -> u32)(cont, SCROLL, core::ptr::null_mut());"""
+
+_APPLIST_CHAIN_NEW = """\
+    let vis_row = unsafe { add_vis_row(cont, data, row, &align_to, &add_flag, &set_size, &add_cb) };
+    let mut prev = vis_row;
+    for i in 0..ROWS as i32 {
+        let r = get_child(cont, i);
+        if crate::vis::stock_hidden(i as u32) {
+            add_flag(r, 1);
+        } else {
+            align_to(r, prev, OUT_BOTTOM_LEFT, 0, 8);
+            prev = r;
+        }
+    }
+    add_cb(cont, fisheye, SCROLL, row);
+    if vis_row != row {
+        add_cb(cont, fisheye, SCROLL, vis_row);
+    }
+    stock!(EVENT_SEND, fn(Obj, u32, *mut u8) -> u32)(cont, SCROLL, core::ptr::null_mut());"""
+
+_APPLIST_CLICKED_OLD = """\
+extern "C" fn clicked(_e: *mut u8) {
+    stock!(OPEN_VIEW, fn(u32, u32) -> i32)(0xF0, 0);
+}"""
+
+_APPLIST_CLICKED_NEW = """\
+extern "C" fn clicked(_e: *mut u8) {
+    stock!(OPEN_VIEW, fn(u32, u32) -> i32)(0xF0, 0);
+}
+
+extern "C" fn vis_clicked(_e: *mut u8) {
+    stock!(OPEN_VIEW, fn(u32, u32) -> i32)(u32::from(crate::vis::VIEW_ID), 0);
+}
+
+unsafe fn add_vis_row(
+    cont: Obj,
+    data: *mut u8,
+    apps_row: Obj,
+    align_to: &extern "C" fn(Obj, Obj, u32, i32, i32),
+    add_flag: &extern "C" fn(Obj, u32),
+    set_size: &extern "C" fn(Obj, i32, i32),
+    add_cb: &extern "C" fn(Obj, extern "C" fn(*mut u8), u32, *mut u8) -> *mut u8,
+) -> Obj {
+    let Some((block, dsc)) = image_block(ICON, |px| {
+        crate::vis::draw_icon(px);
+        true
+    }) else {
+        return apps_row;
+    };
+    let row = stock!(OBJ_CREATE, fn(Obj) -> Obj)(cont);
+    let img = if row.is_null() { row } else { stock!(VIMG_CREATE, fn(Obj) -> Obj)(row) };
+    if img.is_null() {
+        unsafe { heap::free(RES, block) };
+        return apps_row;
+    }
+    add_cb(img, freed, DELETE, block);
+    set_size(row, 0x18A, ICON as i32);
+    add_cb(row, vis_clicked, SHORT_CLICKED, core::ptr::null_mut());
+    align_to(row, apps_row, OUT_BOTTOM_LEFT, 0, 8);
+    add_flag(img, EVENT_BUBBLE);
+    stock!(VIMG_SET_SRC, fn(Obj, *const ImgDsc) -> ())(img, dsc);
+    let lab = stock!(VLABEL_CREATE, fn(Obj) -> Obj)(row);
+    set_size(lab, 0x172 - ICON as i32, unsafe { *(data.add(0x214) as *const i32) });
+    stock!(OBJ_ADD_STYLE, fn(Obj, *mut u8, u32) -> ())(lab, unsafe { data.add(0x200) }, 0);
+    stock!(VLABEL_SET_LONG_MODE, fn(Obj, u32) -> ())(lab, 3);
+    stock!(VLABEL_SET_TEXT, fn(Obj, *const TextRec) -> ())(lab, &VIS_LABEL);
+    add_flag(lab, EVENT_BUBBLE);
+    align_to(lab, img, OUT_RIGHT_MID, 0x18, 0);
+    row
+}"""
+
+
+@dataclass(frozen=True)
+class BuildResult:
+    sdk_ref: str
+    sdk_commit: str
+    stub_version: int
+    app_bin: Path
+    ota_bin: Path
+    ui_pkg: Path
+    loader_pkg: Path
+
+
+def find_sdk(*, allow_clone: bool = True) -> Path:
+    env = os.environ.get("CMF_WATCH_SDK")
+    if env:
+        path = Path(env).expanduser().resolve()
+        if not (path / ".git").exists():
+            raise FileNotFoundError(f"CMF_WATCH_SDK={path} is not a git repository")
+        return path
+    sibling = paths.ROOT.parent / "cmf-watch-sdk"
+    if (sibling / ".git").exists():
+        return sibling
+    cached = paths.ROOT / "target" / "cmf-watch-sdk"
+    if (cached / ".git").exists():
+        return cached
+    if not allow_clone:
+        raise FileNotFoundError(f"cmf-watch-sdk checkout not found at {sibling}; set CMF_WATCH_SDK")
+    cached.parent.mkdir(parents=True, exist_ok=True)
+    _git(cached.parent, "clone", "--tags", SDK_REPO_URL, str(cached))
+    return cached
+
+
+def _git(cwd: Path, *args: str) -> str:
+    res = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise ValueError(f"git {' '.join(args)} failed: {res.stderr.strip() or res.stdout.strip()}")
+    return res.stdout.strip()
+
+
+def fetch_sdk(sdk_dir: Path) -> None:
+    _git(sdk_dir, "fetch", "--tags", "origin")
+
+
+def stub_version_at(sdk_dir: Path, ref: str) -> int:
+    text = _git(sdk_dir, "show", f"{ref}:fw/wp2-core/src/layout.rs")
+    m = re.search(r"pub\s+const\s+STUB_VERSION:\s*u32\s*=\s*(\d+)\s*;", text)
+    if not m:
+        raise ValueError(f"STUB_VERSION not found in {ref}:fw/wp2-core/src/layout.rs")
+    return int(m.group(1))
+
+
+def resolve_ref(sdk_dir: Path, *, sdk_ref: str | None = None, watch_stub: int | None = None,
+                prefer_remote: bool = True) -> str:
+    if sdk_ref:
+        _git(sdk_dir, "rev-parse", "--verify", f"{sdk_ref}^{{commit}}")
+        return sdk_ref
+    main_ref = "origin/main" if prefer_remote and _ref_exists(sdk_dir, "origin/main") else "main"
+    if watch_stub is None or watch_stub <= 1:
+        return main_ref
+    try:
+        if stub_version_at(sdk_dir, main_ref) == watch_stub:
+            return main_ref
+    except ValueError:
+        pass
+    tag = f"stub-v{watch_stub}"
+    if _ref_exists(sdk_dir, tag):
+        return tag
+    raise ValueError(f"no cmf-watch-sdk ref matches watch stub {watch_stub} (checked {main_ref} and {tag})")
+
+
+def _ref_exists(sdk_dir: Path, ref: str) -> bool:
+    res = subprocess.run(["git", "rev-parse", "--verify", f"{ref}^{{commit}}"], cwd=sdk_dir,
+                         capture_output=True, text=True)
+    return res.returncode == 0
+
+
+def _replace_once(path: Path, old: str, new: str) -> None:
+    text = path.read_text(encoding="utf-8")
+    count = text.count(old)
+    if count != 1:
+        raise ValueError(f"expected 1 occurrence in {path.name}, found {count}:\n{old[:80]}")
+    path.write_text(text.replace(old, new, 1), encoding="utf-8")
+
+
+def apply_overlay(work: Path) -> None:
+    """Apply Menu Visibility onto an isolated cmf-watch-sdk worktree."""
+    stub_src = work / "fw" / "wp2-stub" / "src"
+    shutil.copyfile(OVERLAY_VIS_RS, stub_src / "vis.rs")
+
+    # 1. main.rs: declare mod vis and initialize VisRam at boot
+    _replace_once(stub_src / "main.rs", "mod view;\n", "mod view;\nmod vis;\n")
+    _replace_once(
+        stub_src / "main.rs",
+        "    ram.version_magic = wp2_core::layout::VERSION_MAGIC;\n",
+        "    ram.version_magic = wp2_core::layout::VERSION_MAGIC;\n    vis::boot_init();\n",
+    )
+
+    # 2. view.rs: dispatch view 0xF1 to vis::view_proc
+    _replace_once(
+        stub_src / "view.rs",
+        "pub extern \"C\" fn wp2_view_proc(view_id: u32, msg: u32, data: *mut c_void) -> i32 {\n",
+        "pub extern \"C\" fn wp2_view_proc(view_id: u32, msg: u32, data: *mut c_void) -> i32 {\n"
+        "    if view_id == u32::from(crate::vis::VIEW_ID) {\n"
+        "        return crate::vis::view_proc(view_id, msg, data);\n"
+        "    }\n",
+    )
+
+    # 3. applist.rs: add Menu visibility row and filter hidden stock rows
+    applist = stub_src / "applist.rs"
+    _replace_once(applist, _APPLIST_OLD, _APPLIST_NEW)
+    _replace_once(applist, _APPLIST_LABEL_OLD, _APPLIST_LABEL_NEW)
+    _replace_once(applist, _APPLIST_CHAIN_OLD, _APPLIST_CHAIN_NEW)
+    _replace_once(applist, _APPLIST_CLICKED_OLD, _APPLIST_CLICKED_NEW)
+
+    # 4. ble.rs: add VIS_SLOT (0xFD) for /NAND:/wp2vis/V.pkg alongside LOADER_SLOT (0xFF)
+    ble = stub_src / "ble.rs"
+    _replace_once(
+        ble,
+        "fn busy(ram: &StubRam, slot: u8) -> bool {\n"
+        "    if slot == LOADER_SLOT { ram.loader_active != 0 } else { slot == ram.running_slot }\n"
+        "}",
+        "fn vis_parse(c2: u16, payload: &[u8]) -> Result<Request<'_>, Status> {\n"
+        "    let word = |off: usize| u32::from_le_bytes(payload[off..off + 4].try_into().unwrap());\n"
+        "    match (c2, payload.len()) {\n"
+        "        (INFO, 1) if payload[0] == crate::vis::VIS_SLOT => Ok(Request::Info(crate::vis::VIS_SLOT)),\n"
+        "        (wp2_core::proto::BEGIN, 9) if payload[0] == crate::vis::VIS_SLOT => Ok(Request::Begin {\n"
+        "            slot: crate::vis::VIS_SLOT,\n"
+        "            size: word(1),\n"
+        "            crc: word(5),\n"
+        "        }),\n"
+        "        (DELETE, 1) if payload[0] == crate::vis::VIS_SLOT => Ok(Request::Delete(crate::vis::VIS_SLOT)),\n"
+        "        _ => parse(c2, payload),\n"
+        "    }\n"
+        "}\n\n"
+        "fn busy(ram: &StubRam, slot: u8) -> bool {\n"
+        "    if slot == crate::vis::VIS_SLOT {\n"
+        "        crate::vis::vis_ram().ui_active != 0\n"
+        "    } else if slot == LOADER_SLOT {\n"
+        "        ram.loader_active != 0\n"
+        "    } else {\n"
+        "        slot == ram.running_slot\n"
+        "    }\n"
+        "}",
+    )
+    _replace_once(ble, "    match parse(c2, payload) {\n", "    match vis_parse(c2, payload) {\n")
+    _replace_once(
+        ble,
+        "        Ok(Request::Delete(slot)) => {\n"
+        "            // stub 7: a page's app behind the face goes with its page (forget), as \"Remove page\" + Delete on the watch\n"
+        "            let s = if busy(ram, slot) && (slot == LOADER_SLOT || !behind_face(ram)) {\n"
+        "                Status::Busy\n"
+        "            } else if fs::unlink(&slot_path(slot, false)) < 0 {\n"
+        "                Status::Io\n"
+        "            } else {\n"
+        "                forget(slot);\n"
+        "                drop_data(slot);\n"
+        "                Status::Ok\n"
+        "            };\n"
+        "            status(out, s)\n"
+        "        }",
+        "        Ok(Request::Delete(slot)) => {\n"
+        "            let vis = slot == crate::vis::VIS_SLOT;\n"
+        "            let s = if busy(ram, slot) && (vis || slot == LOADER_SLOT || !behind_face(ram)) {\n"
+        "                Status::Busy\n"
+        "            } else if fs::unlink(&crate::vis::path_for(slot, false)) < 0 {\n"
+        "                Status::Io\n"
+        "            } else {\n"
+        "                if !vis {\n"
+        "                    forget(slot);\n"
+        "                    drop_data(slot);\n"
+        "                }\n"
+        "                Status::Ok\n"
+        "            };\n"
+        "            status(out, s)\n"
+        "        }",
+    )
+    _replace_once(
+        ble,
+        "fn info(slot: u8, out: &mut [u8; MAX_REPLY]) -> usize {\n"
+        "    let mut file: File = [0; 0x2C];\n"
+        "    out[0] = Status::Ok as u8;\n"
+        "    if fs::open(&mut file, &slot_path(slot, false), fs::READ) < 0 {\n",
+        "fn info(slot: u8, out: &mut [u8; MAX_REPLY]) -> usize {\n"
+        "    let mut file: File = [0; 0x2C];\n"
+        "    out[0] = Status::Ok as u8;\n"
+        "    if fs::open(&mut file, &crate::vis::path_for(slot, false), fs::READ) < 0 {\n",
+    )
+    _replace_once(
+        ble,
+        "        fs::unlink(&slot_path(ram.xfer_slot, true));\n",
+        "        fs::unlink(&crate::vis::path_for(ram.xfer_slot, true));\n",
+    )
+    _replace_once(
+        ble,
+        "    if busy(ram, slot) && !behind_face(ram) {\n"
+        "        return Status::Busy;\n"
+        "    }\n"
+        "    let limit = if slot == LOADER_SLOT { LOADER_SIZE } else { APP_SIZE };\n"
+        "    if (size as usize) < HEADER_SIZE || size > HEADER_SIZE as u32 + 2 * limit {\n"
+        "        return Status::BadRequest;\n"
+        "    }\n"
+        "    abort(ram);\n"
+        "    let rc = fs::mkdir(DIR);\n"
+        "    if rc < 0 && rc != EEXIST {\n"
+        "        return Status::Io;\n"
+        "    }\n"
+        "    let tmp = slot_path(slot, true);\n",
+        "    let vis = slot == crate::vis::VIS_SLOT;\n"
+        "    if busy(ram, slot) && (vis || !behind_face(ram)) {\n"
+        "        return Status::Busy;\n"
+        "    }\n"
+        "    let limit = if slot == LOADER_SLOT || vis { LOADER_SIZE } else { APP_SIZE };\n"
+        "    if (size as usize) < HEADER_SIZE || size > HEADER_SIZE as u32 + 2 * limit {\n"
+        "        return Status::BadRequest;\n"
+        "    }\n"
+        "    abort(ram);\n"
+        "    let rc = fs::mkdir(if vis { crate::vis::DIR } else { DIR });\n"
+        "    if rc < 0 && rc != EEXIST {\n"
+        "        return Status::Io;\n"
+        "    }\n"
+        "    let tmp = crate::vis::path_for(slot, true);\n",
+    )
+    _replace_once(
+        ble,
+        "    let tmp = slot_path(slot, true);\n"
+        "    let s = match verify(ram, &tmp) {\n"
+        "        Status::Ok => {\n"
+        "            if name(&slot_path(slot, false)) != name(&tmp) {\n"
+        "                drop_data(slot);\n"
+        "            }\n"
+        "            fs::unlink(&slot_path(slot, false));\n"
+        "            if fs::rename(&tmp, &slot_path(slot, false)) < 0 { Status::Io } else { Status::Ok }\n"
+        "        }\n"
+        "        s => s,\n"
+        "    };\n"
+        "    if s != Status::Ok {\n"
+        "        fs::unlink(&tmp);\n"
+        "    } else if busy(ram, slot) {\n"
+        "        ram.reload = 1;\n"
+        "    }\n",
+        "    let vis = slot == crate::vis::VIS_SLOT;\n"
+        "    let tmp = crate::vis::path_for(slot, true);\n"
+        "    let dst = crate::vis::path_for(slot, false);\n"
+        "    let s = match verify(ram, &tmp) {\n"
+        "        Status::Ok => {\n"
+        "            if !vis && name(&dst) != name(&tmp) {\n"
+        "                drop_data(slot);\n"
+        "            }\n"
+        "            fs::unlink(&dst);\n"
+        "            if fs::rename(&tmp, &dst) < 0 { Status::Io } else { Status::Ok }\n"
+        "        }\n"
+        "        s => s,\n"
+        "    };\n"
+        "    if s != Status::Ok {\n"
+        "        fs::unlink(&tmp);\n"
+        "    } else if !vis && busy(ram, slot) {\n"
+        "        ram.reload = 1;\n"
+        "    }\n",
+    )
+    _replace_once(
+        ble,
+        "    let h = parse_header(&raw).ok().filter(|h| check_slot(h, ram.xfer_slot).is_ok());\n",
+        "    let check_as = if ram.xfer_slot == crate::vis::VIS_SLOT { LOADER_SLOT } else { ram.xfer_slot };\n"
+        "    let h = parse_header(&raw).ok().filter(|h| check_slot(h, check_as).is_ok());\n",
+    )
+
+    # 5. firmware.py: register view 0xF1 (VISIBILITY_VIEW_ID) in the relocated VIEW_TABLE
+    sdk_fw = work / "src" / "wp2apps" / "firmware.py"
+    _replace_once(
+        sdk_fw,
+        "VIEW_ID = 0xF0\n",
+        "VIEW_ID = 0xF0\nVISIBILITY_VIEW_ID = 0xF1\n",
+    )
+    _replace_once(
+        sdk_fw,
+        "    for view_id in (VIEW_ID, *PAGE_VIEWS):\n",
+        "    for view_id in (VIEW_ID, VISIBILITY_VIEW_ID, *PAGE_VIEWS):\n",
+    )
+
+
+def _cargo_cmd_and_env() -> tuple[list[str], dict[str, str]]:
+    env = os.environ.copy()
+    if os.name == "nt":
+        extra = [p for p in (r"C:\msys64\mingw64\bin", r"C:\msys64\ucrt64\bin",
+                             r"C:\Tools\LLVM-19.1.7\bin", r"C:\Tools\xpack-arm\bin") if Path(p).is_dir()]
+        if extra:
+            env["PATH"] = os.pathsep.join(extra) + os.pathsep + env.get("PATH", "")
+        if shutil.which("link.exe") is None and any(Path(p).is_dir() for p in (r"C:\msys64\mingw64\bin", r"C:\msys64\ucrt64\bin")):
+            return ["cargo", "+stable-x86_64-pc-windows-gnu"], env
+    return ["cargo"], env
+
+
+def _find_objcopy(env: dict[str, str]) -> str:
+    for name in ("llvm-objcopy", "arm-none-eabi-objcopy", "rust-objcopy"):
+        hit = shutil.which(name, path=env.get("PATH"))
+        if hit:
+            return hit
+    raise FileNotFoundError("llvm-objcopy or arm-none-eabi-objcopy not found on PATH")
+
+
+def _run(cmd: list[str], *, cwd: Path, env: dict[str, str]) -> None:
+    res = subprocess.run(cmd, cwd=cwd, env=env)
+    if res.returncode != 0:
+        raise ValueError(f"command failed ({res.returncode}): {' '.join(cmd)}")
+
+
+def build_vis_ui(target_dir: Path, *, version: int = 1) -> Path:
+    cargo, env = _cargo_cmd_and_env()
+    objcopy = _find_objcopy(env)
+    fw_dir = paths.ROOT / "fw"
+    _run([*cargo, "build", "--release", "-p", "vis-ui"], cwd=fw_dir, env=env)
+    elf = fw_dir / "target" / "thumbv7em-none-eabi" / "release" / "vis-ui"
+    raw_bin = target_dir / "vis-ui.bin"
+    pkg_out = target_dir / "vis-ui.wp2app"
+    _run([objcopy, "-O", "binary", "--set-section-flags", ".data=alloc,load,contents", str(elf), str(raw_bin)],
+         cwd=paths.ROOT, env=env)
+    entry = package.check_elf(raw_bin.read_bytes(), elf.read_bytes())
+    data = package.pack(raw_bin.read_bytes(), name="menu-visibility", version=version, entry=entry,
+                        relocs=package.relocations(elf.read_bytes()))
+    pkg_out.write_bytes(data)
+    return pkg_out
+
+
+def build_merged(
+    *,
+    output_dir: Path | None = None,
+    sdk_ref: str | None = None,
+    watch_stub: int | None = None,
+    fetch: bool = True,
+    weak: int = 350,
+    motor: int = 1000,
+    version_code: int | None = None,
+    temp_only: bool = False,
+    ui_version: int = 1,
+) -> BuildResult:
+    target_dir = (output_dir or paths.ROOT / "target").resolve()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    sdk_dir = find_sdk()
+    if fetch:
+        fetch_sdk(sdk_dir)
+    ref = resolve_ref(sdk_dir, sdk_ref=sdk_ref, watch_stub=watch_stub)
+    commit = _git(sdk_dir, "rev-parse", ref)
+    stub_ver = stub_version_at(sdk_dir, commit)
+
+    cargo, env = _cargo_cmd_and_env()
+    objcopy = _find_objcopy(env)
+    env["CMF_WATCH_UTILS"] = str(paths.cmf_watch_utils())
+
+    ui_pkg = build_vis_ui(target_dir, version=ui_version)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp) / "sdk"
+        _git(sdk_dir, "worktree", "add", "--detach", str(work), commit)
+        try:
+            apply_overlay(work)
+            # Reuse the SDK's existing Cargo target cache when available to keep builds fast
+            shared_target = sdk_dir / "fw" / "target"
+            if shared_target.is_dir():
+                env["CARGO_TARGET_DIR"] = str(shared_target)
+            sdk_fw = work / "fw"
+            _run([*cargo, "build", "--release", "-p", "wp2-stub", "-p", "wp2-loader"], cwd=sdk_fw, env=env)
+            release_out = (shared_target if shared_target.is_dir() else sdk_fw / "target") / "thumbv7em-none-eabi" / "release"
+
+            stub_bin = target_dir / "wp2-stub-vis.bin"
+            loader_bin = target_dir / "loader.bin"
+            loader_pkg = target_dir / "loader.wp2app"
+            app_bin = target_dir / "app-vis.bin"
+            ota_bin = target_dir / "fw-vis.bin"
+
+            _run([objcopy, "-O", "binary", str(release_out / "wp2-stub"), str(stub_bin)], cwd=work, env=env)
+            _run([objcopy, "-O", "binary", "--set-section-flags", ".data=alloc,load,contents",
+                  str(release_out / "wp2-loader"), str(loader_bin)], cwd=work, env=env)
+
+            # Use the patched SDK Python package (`wp2apps`) directly from `work/src`
+            py_env = env.copy()
+            py_env["PYTHONPATH"] = str(work / "src") + os.pathsep + py_env.get("PYTHONPATH", "")
+            py = os.sys.executable
+
+            loader_pkg.unlink(missing_ok=True)
+            _run([py, "-m", "wp2apps.cli", "pack", str(loader_bin), "--elf", str(release_out / "wp2-loader"),
+                  "--kind", "loader", "--name", "loader", "--version", "1", "--output", str(loader_pkg)],
+                 cwd=work, env=py_env)
+
+            app_bin.unlink(missing_ok=True)
+            _run([py, "-m", "wp2apps.cli", "firmware", "--stub", str(stub_bin),
+                  "--motor", str(motor), "--weak", str(weak), "--output", str(app_bin)],
+                 cwd=work, env=py_env)
+
+            ota_bin.unlink(missing_ok=True)
+            ota_cmd = [py, "-m", "wp2apps.cli", "ota-image", "--app", str(app_bin), "--output", str(ota_bin)]
+            if version_code is not None:
+                ota_cmd += ["--version-code", hex(version_code)]
+            if temp_only:
+                ota_cmd.append("--temp-only")
+            _run(ota_cmd, cwd=work, env=py_env)
+        finally:
+            subprocess.run(["git", "worktree", "remove", "--force", str(work)], cwd=sdk_dir,
+                           capture_output=True, text=True)
+
+    return BuildResult(
+        sdk_ref=ref,
+        sdk_commit=commit,
+        stub_version=stub_ver,
+        app_bin=app_bin,
+        ota_bin=ota_bin,
+        ui_pkg=ui_pkg,
+        loader_pkg=loader_pkg,
+    )

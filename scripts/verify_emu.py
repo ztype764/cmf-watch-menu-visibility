@@ -18,6 +18,8 @@ FIXTURES = ROOT.parent / "cmf-watch-utils" / "fixtures"
 GDB = Path(r"C:\Tools\xpack-arm\bin\arm-none-eabi-gdb.exe")
 
 STUB_RAM = 0x3871_EEC0
+VIS_RAM = 0x3871_FCC0
+SPIN_ADDR = 0x3871_FE80
 AWAKE_PTR = 0x3803_7D14
 OS_MUTEX_LOCK = 0x101B_E219
 CURRENT_THREAD = 0x3804_45B8
@@ -86,7 +88,7 @@ def gdb(port: int, *commands: str) -> str:
 
 def call(gdb_port: int, fn: int, *args: int, thread: bytes = b"ui_s") -> int:
     regs = [f"r{i}" for i in range(13)] + ["sp", "lr", "pc", "xpsr"]
-    spin = STUB_RAM + 0xE00
+    spin = SPIN_ADDR
     only = f" if *(unsigned *)(*(unsigned *){CURRENT_THREAD:#x} + 0x78) == {int.from_bytes(thread, 'little'):#x}" if thread else ""
     out = gdb(
         gdb_port,
@@ -194,7 +196,7 @@ def main():
                 break
             time.sleep(1)
 
-        spin = STUB_RAM + 0xE00
+        spin = SPIN_ADDR
         regs = [f"r{i}" for i in range(13)] + ["sp", "lr", "pc", "xpsr"]
         only = f" if *(unsigned *)(*(unsigned *){CURRENT_THREAD:#x} + 0x78) == {int.from_bytes(b'ui_s', 'little'):#x}"
 
@@ -236,24 +238,24 @@ def main():
             *(f"set ${r} = $saved_{r}" for r in regs if r != "xpsr"),
         )
 
-        # Open view 0x12 -> Menu visibility at row 0
+        # Open view 0x12 -> Custom Apps at row 0 (y=128), Menu visibility at row 1 (y=232)
         call(gdb_port, OPEN_VIEW, 0x12, 0)
         gsleep(qmp, 1.5)
         save_png("1_applist_before.png")
 
-        # Tap Menu visibility at row 0 (y=128) -> opens 0xF1 directly
-        send_input(qmp, "t 1 200 128", "t 0 200 128", pause=2.0)
+        # Tap Menu visibility at row 1 (y=232) -> opens 0xF1 directly
+        send_input(qmp, "t 1 200 232", "t 0 200 232", pause=2.0)
         save_png("2_visibility.png")
-        ram_hdr = peek(qmp, STUB_RAM, 24)
-        print("StubRam[0..24]:", ram_hdr.hex())
-        assert ram_hdr[:4] == b"V2PW" or ram_hdr[:4] == b"WP2V" or struct.unpack_from("<I", ram_hdr, 0)[0] == 0x57503256
+        ram_hdr = peek(qmp, VIS_RAM, 24)
+        print("VisRam[0..24]:", ram_hdr.hex())
+        assert struct.unpack_from("<I", ram_hdr, 0)[0] == 0x57503256
         assert ram_hdr[4:6] == b"\x01\x01", f"UI not active: {ram_hdr.hex()}"
 
         # Toggle Exercise (row 0, y=180) and Exercise Records (row 1, y=308)
         send_input(qmp, "t 1 200 180", "t 0 200 180", pause=1.0)
         send_input(qmp, "t 1 200 308", "t 0 200 308", pause=1.0)
         save_png("3_visibility_toggled.png")
-        mask = struct.unpack_from("<I", peek(qmp, STUB_RAM + 20, 4), 0)[0]
+        mask = struct.unpack_from("<I", peek(qmp, VIS_RAM + 20, 4), 0)[0]
         print("stock_hidden_mask after toggle:", hex(mask))
         assert mask == 3
 
@@ -275,7 +277,7 @@ def main():
         call(gdb_port, OPEN_VIEW, 0x12, 0)
         gsleep(qmp, 1.5)
         save_png("5_applist_after_reboot.png")
-        mask_after = struct.unpack_from("<I", peek(qmp, STUB_RAM + 20, 4), 0)[0]
+        mask_after = struct.unpack_from("<I", peek(qmp, VIS_RAM + 20, 4), 0)[0]
         print("stock_hidden_mask after reboot:", hex(mask_after))
         assert mask_after == 3
 

@@ -8,8 +8,9 @@ from . import package
 from .link import SYSTEM
 
 MAX_DATA = 128
-UI_SLOT = 0xFF
+VIS_SLOT = 0xFD
 STUB_SLOT = 0xFE
+UI_SLOT = 0xFF
 INFO, BEGIN, DATA, END, DELETE = 0x90A0, 0x90A1, 0x90A2, 0x90A3, 0x90A4
 
 
@@ -49,8 +50,23 @@ async def _call(s, c2: int, payload: bytes) -> bytes:
     return reply[1:]
 
 
-async def info(s) -> Header | None:
-    raw = await _call(s, INFO, bytes([UI_SLOT]))
+async def detect_slot(s) -> int:
+    """Use slot 0xFD on merged wp2-stub firmware; only fall back to 0xFF on legacy standalone vis-stub."""
+    reply = await s.request(SYSTEM, INFO, bytes([VIS_SLOT]), INFO | 0xA000)
+    if reply[:1] == bytes([Status.OK]):
+        return VIS_SLOT
+    st = await stub(s)
+    if st.version >= 2 or (st.abi_minor or 0) > 0:
+        raise ValueError(
+            f"watch runs wp2-stub v{st.version} without Menu Visibility support; run `wp2vis upgrade` first"
+        )
+    return UI_SLOT
+
+
+async def info(s, slot: int | None = None) -> Header | None:
+    if slot is None:
+        slot = await detect_slot(s)
+    raw = await _call(s, INFO, bytes([slot]))
     if not raw:
         return None
     if len(raw) != package.HEADER_SIZE:
@@ -67,18 +83,23 @@ class Stub:
 
 async def stub(s) -> Stub:
     reply = await s.request(SYSTEM, INFO, bytes([STUB_SLOT]), INFO | 0xA000)
+    if reply[:1] == bytes([Status.BAD_REQUEST]):
+        return Stub(1, 0)
     if len(reply) != 6 or reply[0] != Status.OK:
         raise ValueError(f"unexpected stub version reply {reply.hex()}")
     return Stub(struct.unpack_from("<I", reply, 1)[0], reply[5])
 
 
-async def install(s, data: bytes) -> None:
+async def install(s, data: bytes, slot: int | None = None) -> int:
     package.parse(data)
-    await upload(s, data)
+    if slot is None:
+        slot = await detect_slot(s)
+    await upload(s, slot, data)
+    return slot
 
 
-async def upload(s, data: bytes) -> None:
-    await _call(s, BEGIN, struct.pack("<BII", UI_SLOT, len(data), zlib.crc32(data)))
+async def upload(s, slot: int, data: bytes) -> None:
+    await _call(s, BEGIN, struct.pack("<BII", slot, len(data), zlib.crc32(data)))
     for offset, part in chunks(data):
         reply = await _call(s, DATA, struct.pack("<I", offset) + part)
         if struct.unpack("<I", reply)[0] != offset + len(part):
@@ -86,5 +107,8 @@ async def upload(s, data: bytes) -> None:
     await _call(s, END, b"\0")
 
 
-async def remove(s) -> None:
-    await _call(s, DELETE, bytes([UI_SLOT]))
+async def remove(s, slot: int | None = None) -> int:
+    if slot is None:
+        slot = await detect_slot(s)
+    await _call(s, DELETE, bytes([slot]))
+    return slot

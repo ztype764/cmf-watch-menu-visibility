@@ -1,7 +1,7 @@
 // Minimal BLE install channel on c1 = 0xFFFF, c2 = 0x90A0..=0x90A4 for /NAND:/wp2vis/V.pkg.
 use core::mem::transmute;
 use vis_core::fs::{self, File};
-use vis_core::layout::{stub_ram, ui_path, StubRam, DIR, STUB_VERSION, UI_SIZE};
+use vis_core::layout::{stub_ram, ui_path, vis_ram, StubRam, DIR, STUB_VERSION, UI_SIZE};
 use vis_core::pkg::{check_ui, crc32, parse_header, HEADER_SIZE};
 use vis_core::proto::{parse, Request, Status, DELETE, INFO};
 use vis_core::stock::{AUTHKEY, SESSION_KEY};
@@ -97,7 +97,7 @@ fn handle(ram: &mut StubRam, c2: u16, payload: &[u8], out: &mut [u8; MAX_REPLY])
         }
         Ok(Request::End) => status(out, end(ram)),
         Ok(Request::Delete) => {
-            let s = if ram.ui_active != 0 {
+            let s = if vis_ram().ui_active != 0 {
                 Status::Busy
             } else if fs::unlink(ui_path(false)) < 0 {
                 Status::Io
@@ -129,7 +129,7 @@ fn abort(ram: &mut StubRam) {
 }
 
 fn begin(ram: &mut StubRam, size: u32, crc: u32) -> Status {
-    if ram.ui_active != 0 {
+    if vis_ram().ui_active != 0 {
         return Status::Busy;
     }
     if (size as usize) < HEADER_SIZE || size > HEADER_SIZE as u32 + 2 * UI_SIZE {

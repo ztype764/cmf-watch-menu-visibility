@@ -53,7 +53,7 @@ pub fn set_stock_hidden(mask: u32, index: u32, on: bool) -> u32 {
 #[cfg(target_os = "none")]
 pub fn load_stock_hidden() -> u32 {
     use vis_core::{fs, layout};
-    let ram = layout::stub_ram();
+    let ram = layout::vis_ram();
     if ram.stock_mask_ready != 0 {
         return ram.stock_hidden_mask;
     }
@@ -81,7 +81,7 @@ pub fn save_stock_hidden(index: u32, on: bool) -> bool {
     let ok = fs::write(&mut file, &mask.to_le_bytes()) == 4;
     let closed = fs::close(&mut file) >= 0;
     if ok && closed {
-        let ram = layout::stub_ram();
+        let ram = layout::vis_ram();
         ram.stock_hidden_mask = mask;
         ram.stock_mask_ready = 1;
         true

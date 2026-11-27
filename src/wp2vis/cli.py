@@ -6,11 +6,12 @@ import shutil
 import struct
 import sys
 import tempfile
+import time
 import zlib
 
 from bleak.exc import BleakError
 
-from . import blegatt, firmware, h4, install, link, package, paths
+from . import blegatt, firmware, h4, install, link, package, paths, sdk
 
 
 def cmd_pack(args):
@@ -100,24 +101,169 @@ async def with_watch(args, action):
         return await action(session)
 
 
+async def _detect_watch_stub(address: str | None = None, hci_port: int | None = None) -> tuple[int | None, str | None]:
+    transport = blegatt.gatt_over_ble(address) if address is not None or hci_port is None else h4.gatt_over_h4(hci_port)
+    try:
+        async with transport as gatt:
+            session = link.Session()
+            await session.handshake(gatt)
+            auth_hex = session.authkey.hex() if session.authkey else None
+            return (await install.stub(session)).version, auth_hex
+    except (TimeoutError, ValueError) as error:
+        if "no session" in str(error) or isinstance(error, TimeoutError):
+            return None, None
+        raise
+
+
+def _run_ota_flash(image: Path, *, address: str | None = None, authkey: str | None = None,
+                   key: str | None = None, dry_run: bool = False, stop_after_a040: bool = False,
+                   pace: float = 0.0, pipeline: int = 4) -> None:
+    from cmf_watch_utils import ota_client
+    ns = argparse.Namespace(
+        image=str(image),
+        address=address,
+        authkey=authkey,
+        key=key,
+        version="0100005a",
+        ota_write=ota_client.OTA_SVC,
+        idle_timeout=120.0,
+        pace=pace,
+        pipeline=pipeline,
+        dry_run=dry_run,
+        stop_after_a040=stop_after_a040,
+        verbose=False,
+    )
+    ota = ota_client.Ota(ns)
+    asyncio.run(ota.run())
+    if not dry_run and not stop_after_a040 and not ota.end_sent:
+        raise ValueError("OTA transfer did not complete with 0x9041 END")
+
+
+async def _install_after_reboot(address: str | None, ui_data: bytes, loader_data: bytes | None,
+                                wait_seconds: float = 90.0) -> int:
+    deadline = time.monotonic() + wait_seconds
+    last_err: Exception | None = None
+    while time.monotonic() < deadline:
+        try:
+            async with blegatt.gatt_over_ble(address, timeout=15.0) as gatt:
+                session = link.Session()
+                await session.handshake(gatt)
+                if loader_data is not None:
+                    await install.upload(session, install.UI_SLOT, loader_data)
+                return await install.install(session, ui_data)
+        except (BleakError, OSError, TimeoutError, ValueError) as err:
+            last_err = err
+            await asyncio.sleep(3.0)
+    raise TimeoutError(f"watch did not reconnect after OTA reboot: {last_err}")
+
+
+def cmd_build(args):
+    watch_stub = None
+    if args.address or args.hci_port:
+        watch_stub, _ = asyncio.run(_detect_watch_stub(args.address, args.hci_port))
+    res = sdk.build_merged(
+        output_dir=args.output_dir,
+        sdk_ref=args.sdk_ref,
+        watch_stub=watch_stub,
+        fetch=not args.no_fetch,
+        weak=args.weak,
+        motor=args.motor,
+        version_code=args.version_code,
+        temp_only=args.temp_only,
+        ui_version=args.ui_version,
+    )
+    nor_out = None
+    if args.nor:
+        nor_path = args.output_dir / "nor-vis.bin"
+        nor_path.write_bytes(firmware.stage_nor(args.nor.read_bytes(), res.app_bin.read_bytes()))
+        nor_out = str(nor_path)
+    print(json.dumps({
+        "sdk_ref": res.sdk_ref,
+        "sdk_commit": res.sdk_commit,
+        "stub_version": res.stub_version,
+        "app_bin": str(res.app_bin),
+        "ota_bin": str(res.ota_bin),
+        "ui_pkg": str(res.ui_pkg),
+        "loader_pkg": str(res.loader_pkg),
+        "nor": nor_out,
+    }, indent=2))
+
+
+def cmd_flash(args):
+    _run_ota_flash(
+        args.image,
+        address=args.address,
+        authkey=args.authkey,
+        key=args.key,
+        dry_run=args.dry_run,
+        stop_after_a040=args.stop_after_a040,
+        pace=args.pace,
+        pipeline=args.pipeline,
+    )
+
+
+def cmd_upgrade(args):
+    watch_stub, detected_authkey = asyncio.run(_detect_watch_stub(args.address))
+    res = sdk.build_merged(
+        output_dir=args.output_dir,
+        sdk_ref=args.sdk_ref,
+        watch_stub=watch_stub,
+        fetch=not args.no_fetch,
+        weak=args.weak,
+        motor=args.motor,
+        version_code=args.version_code,
+        ui_version=args.ui_version,
+    )
+    _run_ota_flash(
+        res.ota_bin,
+        address=args.address,
+        authkey=args.authkey or detected_authkey,
+        key=args.key,
+        dry_run=args.dry_run,
+        stop_after_a040=args.stop_after_a040,
+        pace=args.pace,
+        pipeline=args.pipeline,
+    )
+    if args.dry_run or args.stop_after_a040:
+        return
+    time.sleep(8.0)
+    loader_data = res.loader_pkg.read_bytes() if args.with_loader else None
+    slot = asyncio.run(_install_after_reboot(args.address, res.ui_pkg.read_bytes(), loader_data))
+    print(json.dumps({
+        "upgraded": True,
+        "sdk_ref": res.sdk_ref,
+        "sdk_commit": res.sdk_commit,
+        "stub_version": res.stub_version,
+        "ui_slot": hex(slot),
+        "loader_updated": args.with_loader,
+    }, indent=2))
+
+
 def cmd_install(args):
     data = args.package.read_bytes()
-    asyncio.run(with_watch(args, lambda s: install.install(s, data)))
-    print(json.dumps({"installed": "V"}))
+    slot = asyncio.run(with_watch(args, lambda s: install.install(s, data)))
+    print(json.dumps({"installed": "V", "slot": hex(slot)}))
 
 
 def cmd_remove(args):
-    asyncio.run(with_watch(args, install.remove))
-    print(json.dumps({"removed": "V"}))
+    slot = asyncio.run(with_watch(args, install.remove))
+    print(json.dumps({"removed": "V", "slot": hex(slot)}))
 
 
 def cmd_status(args):
     async def both(s):
-        return await install.stub(s), await install.info(s)
+        st = await install.stub(s)
+        try:
+            slot = await install.detect_slot(s)
+            ui = await install.info(s, slot)
+        except ValueError:
+            slot, ui = None, None
+        return st, slot, ui
 
-    stub, ui = asyncio.run(with_watch(args, both))
+    stub, slot, ui = asyncio.run(with_watch(args, both))
     print(json.dumps({
         "stub": {"version": stub.version, "abi_minor": stub.abi_minor},
+        "visibility_slot": None if slot is None else hex(slot),
         "ui": None if ui is None else {"name": ui.name, "version": ui.version, "kind": ui.kind},
     }))
 
@@ -145,7 +291,7 @@ def parser():
     info.add_argument("package", type=Path)
     info.set_defaults(handler=cmd_info)
 
-    fw = commands.add_parser("firmware", help="Patch stock app.bin with vis-stub")
+    fw = commands.add_parser("firmware", help="Patch stock app.bin with standalone vis-stub")
     fw.add_argument("--stub", type=Path, required=True)
     fw.add_argument("--output", type=Path, required=True)
     fw.set_defaults(handler=cmd_firmware)
@@ -162,6 +308,48 @@ def parser():
     nor.add_argument("--app", type=Path, required=True)
     nor.add_argument("--output", type=Path, required=True)
     nor.set_defaults(handler=cmd_nor)
+
+    build = commands.add_parser(
+        "build",
+        help="Build merged fw-vis.bin + vis-ui.wp2app from cmf-watch-sdk git (preserving all stub features)",
+    )
+    build.add_argument("--sdk-ref", help="Git ref in cmf-watch-sdk (default: match watch stub or main)")
+    build.add_argument("--no-fetch", action="store_true", help="Do not run git fetch on cmf-watch-sdk")
+    build.add_argument("--address", help="Query watch BLE address to match its installed stub version")
+    build.add_argument("--hci-port", type=int, help="Query emulator H4 port to match its stub version")
+    build.add_argument("--weak", type=int, default=350, metavar="PERMILLE", help="Weak vibration permille (default 350)")
+    build.add_argument("--motor", type=int, default=1000, metavar="PERMILLE", help="Motor scale permille (default 1000)")
+    build.add_argument("--version-code", type=lambda s: int(s, 0), metavar="N")
+    build.add_argument("--temp-only", action="store_true")
+    build.add_argument("--ui-version", type=int, default=1)
+    build.add_argument("--output-dir", type=Path, default=Path("target"))
+    build.add_argument("--nor", type=Path, help="Optional stock NOR image to also emit target/nor-vis.bin")
+    build.set_defaults(handler=cmd_build)
+
+    for cmd_name, fn, help_text in (
+        ("flash", cmd_flash, "Flash an OTA firmware image over BLE using cmf-watch-utils"),
+        ("upgrade", cmd_upgrade, "Detect watch stub, build merged firmware from git, flash OTA, and install vis-ui"),
+    ):
+        sub = commands.add_parser(cmd_name, help=help_text)
+        if cmd_name == "flash":
+            sub.add_argument("--image", type=Path, default=Path("target/fw-vis.bin"))
+        else:
+            sub.add_argument("--sdk-ref", help="Git ref in cmf-watch-sdk (default: match watch stub or main)")
+            sub.add_argument("--no-fetch", action="store_true")
+            sub.add_argument("--weak", type=int, default=350, metavar="PERMILLE")
+            sub.add_argument("--motor", type=int, default=1000, metavar="PERMILLE")
+            sub.add_argument("--version-code", type=lambda s: int(s, 0), metavar="N")
+            sub.add_argument("--ui-version", type=int, default=1)
+            sub.add_argument("--output-dir", type=Path, default=Path("target"))
+            sub.add_argument("--with-loader", action="store_true", help="Also upload loader.wp2app after OTA reboot")
+        sub.add_argument("--address", help="Watch BLE address")
+        sub.add_argument("--authkey", help="16-byte hex authkey override")
+        sub.add_argument("--key", help="16-byte hex session key override")
+        sub.add_argument("--pace", type=float, default=0.0)
+        sub.add_argument("--pipeline", type=int, default=4)
+        sub.add_argument("--dry-run", action="store_true")
+        sub.add_argument("--stop-after-a040", action="store_true")
+        sub.set_defaults(handler=fn)
 
     for name, fn, help_text in (
         ("install", cmd_install, "Install or update vis-ui package over BLE/H4"),

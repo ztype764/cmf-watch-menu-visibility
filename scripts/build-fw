@@ -1,15 +1,5 @@
 #!/usr/bin/env bash
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
-out=$root/fw/target/thumbv7em-none-eabi/release
-(cd "$root/fw" && cargo build --release -p vis-stub -p vis-ui)
-mkdir -p "$root/target"
 cd "$root"
-objcopy=$(command -v llvm-objcopy || command -v arm-none-eabi-objcopy)
-"$objcopy" -O binary "$out/vis-stub" target/vis-stub.bin
-"$objcopy" -O binary --set-section-flags .data=alloc,load,contents "$out/vis-ui" target/vis-ui.bin
-rm -f target/vis-ui.wp2app target/app-vis.bin
-uv run --locked wp2vis pack target/vis-ui.bin --elf "$out/vis-ui" --name menu-visibility \
-    --version "${VIS_UI_VERSION:-1}" --output target/vis-ui.wp2app
-uv run --locked wp2vis firmware --stub target/vis-stub.bin --output target/app-vis.bin
-echo "$root/target/app-vis.bin"
+uv run --locked wp2vis build --ui-version "${VIS_UI_VERSION:-1}" "$@"
