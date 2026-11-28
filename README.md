@@ -45,3 +45,17 @@ Once the merged firmware is on the watch, future UI updates only need BLE (no OT
 ```bash
 uv run wp2vis install --address <WATCH_ADDR> target/vis-ui.wp2app
 ```
+
+## Verification
+
+Verified end-to-end in the QEMU emulator (`uv run python scripts/verify_emu.py`) with `0` fatal errors and confirmed on real hardware (`CMF Watch Pro 2`, `stub 10`):
+
+| App list (`0x12`) before | Menu visibility (`0xF1`) | Toggled off | App list (`0x12`) after | After cold reboot |
+|---|---|---|---|---|
+| ![App list before](docs/images/1_applist_before.png) | ![Visibility screen](docs/images/2_visibility.png) | ![Visibility toggled](docs/images/3_visibility_toggled.png) | ![App list after](docs/images/4_applist_after.png) | ![App list after reboot](docs/images/5_applist_after_reboot.png) |
+
+1. **Before:** `Custom Apps` (`0xF0`) and `Menu visibility` (`0xF1`) appear at the top of the stock app list above `Exercise`.
+2. **Menu visibility (`0xF1`):** Native LVGL pill switches loaded from `/NAND:/wp2vis/V.pkg`.
+3. **Toggled:** `Exercise` and `Exercise Records` toggled off (`stock_hidden_mask = 0x3` saved to `/NAND:/wp2vis/.stock-hidden`).
+4. **After right-swipe:** Hidden items disappear immediately while `Custom Apps`, `Menu visibility`, and remaining stock items stay re-chained.
+5. **After cold reboot:** Hidden state persists across SoC reset (`system_reset`).
