@@ -1,6 +1,6 @@
 # CMF Watch Pro 2 — Menu Visibility
 
-**Menu visibility** toggle feature for the CMF Watch Pro 2 (`JX402` `1.0.0.73`), built directly onto your watch's `cmf-watch-sdk` firmware (`1.0.0.73-wp2.13 stub10` or latest from git) so all custom watch features (`Custom Apps` / App Loader, 16 app slots, widgets, app pages, watch face bootloop guard, `Weak` vibration, and channel `K`) stay intact.
+**Menu visibility** toggle feature for the CMF Watch Pro 2 , built directly onto your watch's `cmf-watch-sdk` firmware (or latest from git) so all custom watch features (`Custom Apps` / App Loader, 16 app slots, widgets, app pages, watch face bootloop guard, `Weak` vibration, and channel `K`) stay intact.
 
 It lets you hide or show any of the 25 stock menu items directly from a **"Menu visibility"** row inside the watch's stock app list (`view 0x12`), using native LVGL pill toggle switches persisted to `/NAND:/wp2vis/.stock-hidden`.
 
@@ -38,6 +38,7 @@ To detect your watch's current stub version (e.g. `stub10`), pull the matching/l
 uv run wp2vis scan --show-address
 uv run wp2vis upgrade --address <WATCH_ADDR>
 ```
+wp2vis is non destructive to app-loader, flashing wp2vis patched fw will not remove apps or appsloader
 
 Once the merged firmware is on the watch, future UI updates only need BLE (no OTA re-flash):
 
