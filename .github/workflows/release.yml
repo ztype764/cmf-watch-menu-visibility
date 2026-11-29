@@ -1,0 +1,138 @@
+name: Release Patched Firmware
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild and update the release even if the FMC version tag already exists
+        type: boolean
+        default: false
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      should_release: ${{ steps.fmc.outputs.should_release }}
+      version: ${{ steps.fmc.outputs.version }}
+      stub: ${{ steps.fmc.outputs.stub }}
+      tag: ${{ steps.fmc.outputs.tag }}
+      source: ${{ steps.fmc.outputs.source }}
+      updated: ${{ steps.fmc.outputs.updated }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check FMC community firmware version
+        id: fmc
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force == true }}
+        run: |
+          info=$(PYTHONPATH=src python3 -m wp2vis.fmc)
+          echo "$info"
+          version=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["version"])' "$info")
+          stub=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["stub"])' "$info")
+          tag=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["tag"])' "$info")
+          source=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["source"])' "$info")
+          updated=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["updated"])' "$info")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "stub=$stub" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "source=$source" >> "$GITHUB_OUTPUT"
+          echo "updated=$updated" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" >/dev/null 2>&1 && [ "$FORCE" != "true" ]; then
+            echo "Release $tag already exists for FMC firmware $version; skipping."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  release:
+    needs: check
+    if: needs.check.outputs.should_release == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/checkout@v4
+        with:
+          repository: freethinkel/cmf-watch-utils
+          ref: 0f768dc371dbb15a09ec34c4189e128c83f22e74
+          path: cmf-watch-utils
+          lfs: false
+
+      - name: Pull stock JX402 1.0.0.73 firmware
+        working-directory: cmf-watch-utils
+        run: |
+          git lfs pull --include dumps/binaries/firmware/JX402_V1.0.0.73.bin
+          sha256sum dumps/binaries/firmware/JX402_V1.0.0.73.bin | grep -q '^30903fc8'
+
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Install Rust toolchain and llvm-objcopy
+        run: |
+          rustup target add thumbv7em-none-eabi
+          rustup component add llvm-tools
+          echo "$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin" >> "$GITHUB_PATH"
+
+      - name: Run unit tests
+        env:
+          CMF_WATCH_UTILS: ${{ github.workspace }}/cmf-watch-utils
+        run: |
+          uv run --locked python -m unittest discover -s tests -v
+          (cd fw && cargo test -p vis-core -p vis-ui --target x86_64-unknown-linux-gnu)
+
+      - name: Build merged patched firmware
+        id: build
+        env:
+          CMF_WATCH_UTILS: ${{ github.workspace }}/cmf-watch-utils
+        run: |
+          res=$(uv run --locked wp2vis build --fmc)
+          echo "$res"
+          sdk_commit=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["sdk_commit"])' "$res")
+          echo "sdk_commit=$sdk_commit" >> "$GITHUB_OUTPUT"
+          sha256sum target/fw-vis.bin target/vis-ui.wp2app
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+          VERSION: ${{ needs.check.outputs.version }}
+          STUB: ${{ needs.check.outputs.stub }}
+          SOURCE: ${{ needs.check.outputs.source }}
+          UPDATED: ${{ needs.check.outputs.updated }}
+          SDK_COMMIT: ${{ steps.build.outputs.sdk_commit }}
+        run: |
+          git config user.name github-actions[bot]
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          if ! git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            git tag "$TAG" "$GITHUB_SHA"
+            git push origin "$TAG"
+          fi
+          fw_sha=$(sha256sum target/fw-vis.bin | cut -d' ' -f1)
+          ui_sha=$(sha256sum target/vis-ui.wp2app | cut -d' ' -f1)
+          cat > notes.md <<EOF
+          Patched **CMF Watch Pro 2** firmware with **Menu visibility** built onto FMC community firmware \`${VERSION}\` (stub \`${STUB}\`).
+
+          - **FMC version:** \`${VERSION}\` (updated \`${UPDATED}\`)
+          - **Upstream SDK:** ${SOURCE} (\`${SDK_COMMIT}\`)
+          - **Assets:**
+            - \`fw-vis.bin\` (SHA-256: \`${fw_sha}\`)
+            - \`vis-ui.wp2app\` (SHA-256: \`${ui_sha}\`)
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "Menu Visibility ${VERSION}" --notes-file notes.md
+            gh release upload "$TAG" target/fw-vis.bin target/vis-ui.wp2app --clobber
+          else
+            gh release create "$TAG" target/fw-vis.bin target/vis-ui.wp2app \
+              --title "Menu Visibility ${VERSION}" \
+              --notes-file notes.md
+          fi

@@ -6,11 +6,12 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 
 from . import firmware, package, paths
 
-SDK_REPO_URL = "https://github.com/fmctools/cmf-watch-sdk"
+SDK_REPO_URL = "https://github.com/cmf-tech-community/cmf-watch-sdk"
 OVERLAY_VIS_RS = paths.ROOT / "fw" / "vis-overlay" / "vis.rs"
 
 _APPLIST_OLD = """\
@@ -129,7 +130,7 @@ class BuildResult:
     loader_pkg: Path
 
 
-def find_sdk(*, allow_clone: bool = True) -> Path:
+def find_sdk(*, allow_clone: bool = True, repo_url: str = SDK_REPO_URL) -> Path:
     env = os.environ.get("CMF_WATCH_SDK")
     if env:
         path = Path(env).expanduser().resolve()
@@ -145,7 +146,7 @@ def find_sdk(*, allow_clone: bool = True) -> Path:
     if not allow_clone:
         raise FileNotFoundError(f"cmf-watch-sdk checkout not found at {sibling}; set CMF_WATCH_SDK")
     cached.parent.mkdir(parents=True, exist_ok=True)
-    _git(cached.parent, "clone", "--tags", SDK_REPO_URL, str(cached))
+    _git(cached.parent, "clone", "--tags", repo_url, str(cached))
     return cached
 
 
@@ -156,8 +157,8 @@ def _git(cwd: Path, *args: str) -> str:
     return res.stdout.strip()
 
 
-def fetch_sdk(sdk_dir: Path) -> None:
-    _git(sdk_dir, "fetch", "--tags", "origin")
+def fetch_sdk(sdk_dir: Path, repo_url: str | None = None) -> None:
+    _git(sdk_dir, "fetch", "--tags", repo_url or "origin")
 
 
 def stub_version_at(sdk_dir: Path, ref: str) -> int:
@@ -396,6 +397,23 @@ def apply_overlay(work: Path) -> None:
         "    for view_id in (VIEW_ID, VISIBILITY_VIEW_ID, *PAGE_VIEWS):\n",
     )
 
+    # 6. paths.py: reuse the active venv's fwkit directly instead of creating a nested uv env in the worktree
+    sdk_paths = work / "src" / "wp2apps" / "paths.py"
+    _replace_once(
+        sdk_paths,
+        "def fwkit(*args) -> str:\n"
+        "    try:\n"
+        '        return subprocess.run(["uv", "run", "--locked", "fwkit", *map(str, args)], cwd=ROOT, check=True,\n'
+        "                              capture_output=True, text=True).stdout\n",
+        "def fwkit(*args) -> str:\n"
+        "    import shutil, sys\n"
+        '    exe = Path(sys.executable).with_name("fwkit.exe" if sys.platform == "win32" else "fwkit")\n'
+        '    cmd = [str(exe)] if exe.is_file() else ([shutil.which("fwkit")] if shutil.which("fwkit") else ["uv", "run", "--locked", "fwkit"])\n'
+        "    try:\n"
+        "        return subprocess.run([*cmd, *map(str, args)], cwd=ROOT, check=True,\n"
+        "                              capture_output=True, text=True).stdout\n",
+    )
+
 
 def _cargo_cmd_and_env() -> tuple[list[str], dict[str, str]]:
     env = os.environ.copy()
@@ -418,7 +436,7 @@ def _find_objcopy(env: dict[str, str]) -> str:
 
 
 def _run(cmd: list[str], *, cwd: Path, env: dict[str, str]) -> None:
-    res = subprocess.run(cmd, cwd=cwd, env=env)
+    res = subprocess.run(cmd, cwd=cwd, env=env, stdout=sys.stderr)
     if res.returncode != 0:
         raise ValueError(f"command failed ({res.returncode}): {' '.join(cmd)}")
 
@@ -445,6 +463,7 @@ def build_merged(
     output_dir: Path | None = None,
     sdk_ref: str | None = None,
     watch_stub: int | None = None,
+    repo_url: str = SDK_REPO_URL,
     fetch: bool = True,
     weak: int = 350,
     motor: int = 1000,
@@ -454,7 +473,7 @@ def build_merged(
 ) -> BuildResult:
     target_dir = (output_dir or paths.ROOT / "target").resolve()
     target_dir.mkdir(parents=True, exist_ok=True)
-    sdk_dir = find_sdk()
+    sdk_dir = find_sdk(repo_url=repo_url)
     if fetch:
         fetch_sdk(sdk_dir)
     ref = resolve_ref(sdk_dir, sdk_ref=sdk_ref, watch_stub=watch_stub)
@@ -467,7 +486,8 @@ def build_merged(
 
     ui_pkg = build_vis_ui(target_dir, version=ui_version)
 
-    with tempfile.TemporaryDirectory() as tmp:
+    subprocess.run(["git", "worktree", "prune"], cwd=sdk_dir, capture_output=True, text=True)
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         work = Path(tmp) / "sdk"
         _git(sdk_dir, "worktree", "add", "--detach", str(work), commit)
         try:
@@ -515,6 +535,7 @@ def build_merged(
         finally:
             subprocess.run(["git", "worktree", "remove", "--force", str(work)], cwd=sdk_dir,
                            capture_output=True, text=True)
+            subprocess.run(["git", "worktree", "prune"], cwd=sdk_dir, capture_output=True, text=True)
 
     return BuildResult(
         sdk_ref=ref,

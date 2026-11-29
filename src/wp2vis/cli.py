@@ -11,7 +11,7 @@ import zlib
 
 from bleak.exc import BleakError
 
-from . import blegatt, firmware, h4, install, link, package, paths, sdk
+from . import blegatt, firmware, fmc, h4, install, link, package, paths, sdk
 
 
 def cmd_pack(args):
@@ -157,18 +157,40 @@ async def _install_after_reboot(address: str | None, ui_data: bytes, loader_data
     raise TimeoutError(f"watch did not reconnect after OTA reboot: {last_err}")
 
 
+def cmd_fmc(args):
+    fw = fmc.fetch_latest()
+    print(json.dumps({
+        "version": fw.version,
+        "stub": fw.stub,
+        "tag": fw.tag,
+        "base": fw.base,
+        "source": fw.source,
+        "updated": fw.updated,
+        "image": fw.image,
+    }, indent=2))
+
+
 def cmd_build(args):
     watch_stub = None
+    repo_url = sdk.SDK_REPO_URL
+    fmc_fw = fmc.fetch_latest() if args.fmc else None
+    version_code = args.version_code
+    if fmc_fw is not None:
+        watch_stub = fmc_fw.stub
+        repo_url = fmc_fw.source
+        if version_code is None:
+            version_code = 0x10000 + fmc_fw.stub
     if args.address or args.hci_port:
         watch_stub, _ = asyncio.run(_detect_watch_stub(args.address, args.hci_port))
     res = sdk.build_merged(
         output_dir=args.output_dir,
         sdk_ref=args.sdk_ref,
         watch_stub=watch_stub,
+        repo_url=repo_url,
         fetch=not args.no_fetch,
         weak=args.weak,
         motor=args.motor,
-        version_code=args.version_code,
+        version_code=version_code,
         temp_only=args.temp_only,
         ui_version=args.ui_version,
     )
@@ -177,7 +199,7 @@ def cmd_build(args):
         nor_path = args.output_dir / "nor-vis.bin"
         nor_path.write_bytes(firmware.stage_nor(args.nor.read_bytes(), res.app_bin.read_bytes()))
         nor_out = str(nor_path)
-    print(json.dumps({
+    out = {
         "sdk_ref": res.sdk_ref,
         "sdk_commit": res.sdk_commit,
         "stub_version": res.stub_version,
@@ -186,7 +208,11 @@ def cmd_build(args):
         "ui_pkg": str(res.ui_pkg),
         "loader_pkg": str(res.loader_pkg),
         "nor": nor_out,
-    }, indent=2))
+    }
+    if fmc_fw is not None:
+        out["fmc_version"] = fmc_fw.version
+        out["release_tag"] = fmc_fw.tag
+    print(json.dumps(out, indent=2))
 
 
 def cmd_flash(args):
@@ -309,10 +335,14 @@ def parser():
     nor.add_argument("--output", type=Path, required=True)
     nor.set_defaults(handler=cmd_nor)
 
+    fmc_cmd = commands.add_parser("fmc", help="Show the latest patched firmware record from FMC community")
+    fmc_cmd.set_defaults(handler=cmd_fmc)
+
     build = commands.add_parser(
         "build",
         help="Build merged fw-vis.bin + vis-ui.wp2app from cmf-watch-sdk git (preserving all stub features)",
     )
+    build.add_argument("--fmc", action="store_true", help="Match the latest firmware version/stub published on FMC")
     build.add_argument("--sdk-ref", help="Git ref in cmf-watch-sdk (default: match watch stub or main)")
     build.add_argument("--no-fetch", action="store_true", help="Do not run git fetch on cmf-watch-sdk")
     build.add_argument("--address", help="Query watch BLE address to match its installed stub version")
