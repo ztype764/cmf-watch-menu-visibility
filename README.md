@@ -30,7 +30,44 @@ uv run wp2vis build --address <WATCH_ADDR>
 uv run python -m unittest discover -s tests -v
 ```
 
-## Flashing / Upgrading the Watch
+## Flashing from Releases (Pre-built)
+
+No Rust toolchain or repo clone is required — you only need [`uv`](https://docs.astral.sh/uv/) and Python 3.12+ (automatically managed by `uv`).
+
+1. Open the [GitHub Releases](https://github.com/ztype764/cmf-watch-menu-visibility/releases/latest) page and download all three assets into the same folder:
+   - `fw-vis.bin`
+   - `vis-ui.wp2app`
+   - `flash-release.py`
+2. Make sure the watch is nearby over Bluetooth, then run from that folder:
+
+```bash
+uv run flash-release.py
+```
+
+If you want to target a specific watch BLE address (or scan first):
+
+```bash
+uv run flash-release.py --scan
+uv run flash-release.py --address <WATCH_ADDR>
+```
+
+You can also download only `flash-release.py` (or pass `--tag <TAG>` to fetch a specific release automatically):
+
+```bash
+# Downloads fw-vis.bin and vis-ui.wp2app from the latest (or tagged) release and flashes them
+uv run flash-release.py --tag 1.0.0.73-wp2.14-patched
+
+# Or update only the Menu visibility UI on a watch that already has merged firmware:
+uv run flash-release.py --ui-only
+```
+
+If you already cloned this repository, you can flash local or downloaded release files directly with `wp2vis`:
+
+```bash
+uv run wp2vis flash --image fw-vis.bin --ui vis-ui.wp2app --address <WATCH_ADDR>
+```
+
+## Flashing / Upgrading from Source
 
 To detect your watch's current stub version (e.g. `stub10`), pull the matching/latest `cmf-watch-sdk` firmware from git, build `target/fw-vis.bin` with Menu Visibility merged in, flash it over BLE OTA, and install `target/vis-ui.wp2app` to slot `0xFD` after reboot:
 
@@ -41,7 +78,8 @@ uv run wp2vis upgrade --address <WATCH_ADDR>
 # Pull and build the latest upstream firmware before flashing:
 uv run wp2vis upgrade -u --address <WATCH_ADDR>
 ```
-wp2vis is non destructive to app-loader, flashing wp2vis patched fw will not remove apps or appsloader
+
+`wp2vis` is non-destructive to App Loader and your installed apps (flashing only updates the merged firmware and installs `vis-ui` into slot `0xFD`), and preserves your phone's Nothing X pairing via Channel K + `0x90A9` (with a one-time pairing bind only when upgrading from an older firmware that lacks `0x90A9`).
 
 Once the merged firmware is on the watch, future UI updates only need BLE (no OTA re-flash):
 

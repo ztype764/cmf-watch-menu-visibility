@@ -3,6 +3,13 @@ name: Release Patched Firmware
 on:
   push:
     branches: [master]
+    paths:
+      - 'fw/**'
+      - 'src/**'
+      - 'scripts/flash-release.py'
+      - 'scripts/build-fw'
+      - 'pyproject.toml'
+      - 'uv.lock'
   workflow_dispatch:
     inputs:
       force:
@@ -119,6 +126,7 @@ jobs:
           fi
           fw_sha=$(sha256sum target/fw-vis.bin | cut -d' ' -f1)
           ui_sha=$(sha256sum target/vis-ui.wp2app | cut -d' ' -f1)
+          script_sha=$(sha256sum scripts/flash-release.py | cut -d' ' -f1)
           cat > notes.md <<EOF
           Patched **CMF Watch Pro 2** firmware with **Menu visibility** built onto FMC community firmware \`${VERSION}\` (stub \`${STUB}\`).
 
@@ -127,12 +135,20 @@ jobs:
           - **Assets:**
             - \`fw-vis.bin\` (SHA-256: \`${fw_sha}\`)
             - \`vis-ui.wp2app\` (SHA-256: \`${ui_sha}\`)
+            - \`flash-release.py\` (SHA-256: \`${script_sha}\`)
+
+          ### Quick Flash
+          Download all three assets into the same folder and run:
+          \`\`\`bash
+          uv run flash-release.py
+          \`\`\`
+          (Pass \`--address <WATCH_ADDR>\` if needed, or \`uv run flash-release.py --scan\` to find your watch.)
           EOF
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release edit "$TAG" --title "Menu Visibility ${VERSION}" --notes-file notes.md
-            gh release upload "$TAG" target/fw-vis.bin target/vis-ui.wp2app --clobber
+            gh release upload "$TAG" target/fw-vis.bin target/vis-ui.wp2app scripts/flash-release.py --clobber
           else
-            gh release create "$TAG" target/fw-vis.bin target/vis-ui.wp2app \
+            gh release create "$TAG" target/fw-vis.bin target/vis-ui.wp2app scripts/flash-release.py \
               --title "Menu Visibility ${VERSION}" \
               --notes-file notes.md
           fi

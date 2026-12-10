@@ -95,7 +95,7 @@ def cmd_nor(args):
 
 
 async def with_watch(args, action):
-    transport = blegatt.gatt_over_ble(args.address) if args.address else h4.gatt_over_h4(args.hci_port)
+    transport = blegatt.gatt_over_ble(args.address) if args.hci_port is None else h4.gatt_over_h4(args.hci_port)
     async with transport as gatt:
         session = link.Session()
         await session.connect_preferred(gatt, allow_bind=True)
@@ -240,24 +240,72 @@ def cmd_build(args):
     print(json.dumps(out, indent=2))
 
 
-def cmd_flash(args):
-    authkey = args.authkey
-    session_key = args.key
-    skip_handshake = False
-    if not authkey and not session_key:
-        authkey, session_key = asyncio.run(_prepare_ota_auth(args.address))
-        skip_handshake = session_key is not None
+def _flash_ota_with_auth(
+    image: Path,
+    *,
+    address: str | None = None,
+    authkey: str | None = None,
+    key: str | None = None,
+    dry_run: bool = False,
+    stop_after_a040: bool = False,
+    pace: float = 0.0,
+    pipeline: int = 4,
+) -> bool:
+    """Prepare OTA auth (preferring Channel K + 0x90A9 to keep Nothing X paired) and flash OTA."""
+    skip_handshake = key is not None and not authkey
+    if not authkey and not key:
+        authkey, key = asyncio.run(_prepare_ota_auth(address))
+        skip_handshake = key is not None
+        if not skip_handshake:
+            print(
+                "Note: watch firmware lacks 0x90A9; using one-time pairing bind for this OTA. "
+                "Future upgrades on the new firmware will preserve phone pairing.",
+                file=sys.stderr,
+            )
     _run_ota_flash(
+        image,
+        address=address,
+        authkey=authkey,
+        key=key,
+        skip_handshake=skip_handshake,
+        dry_run=dry_run,
+        stop_after_a040=stop_after_a040,
+        pace=pace,
+        pipeline=pipeline,
+    )
+    return skip_handshake
+
+
+def cmd_flash(args):
+    if not args.image.is_file():
+        raise FileNotFoundError(f"firmware image not found: {args.image}")
+    ui_data = None
+    if args.ui is not None:
+        if not args.ui.is_file():
+            raise FileNotFoundError(f"visibility UI package not found: {args.ui}")
+        ui_data = args.ui.read_bytes()
+    pairing_preserved = _flash_ota_with_auth(
         args.image,
         address=args.address,
-        authkey=authkey,
-        key=session_key,
-        skip_handshake=skip_handshake,
+        authkey=args.authkey,
+        key=args.key,
         dry_run=args.dry_run,
         stop_after_a040=args.stop_after_a040,
         pace=args.pace,
         pipeline=args.pipeline,
     )
+    if args.dry_run or args.stop_after_a040:
+        return
+    slot = None
+    if ui_data is not None:
+        time.sleep(8.0)
+        slot = asyncio.run(_install_after_reboot(args.address, ui_data, None))
+    print(json.dumps({
+        "flashed": True,
+        "pairing_preserved": pairing_preserved,
+        "image": str(args.image),
+        "ui_slot": None if slot is None else hex(slot),
+    }, indent=2))
 
 
 def cmd_upgrade(args):
@@ -286,24 +334,11 @@ def cmd_upgrade(args):
         )
     else:
         print(f"Using cached build for stub {res.stub_version} ({res.sdk_commit[:7]})", file=sys.stderr)
-    authkey = args.authkey
-    session_key = args.key
-    skip_handshake = False
-    if not authkey and not session_key:
-        authkey, session_key = asyncio.run(_prepare_ota_auth(args.address))
-        skip_handshake = session_key is not None
-        if not skip_handshake:
-            print(
-                "Note: watch firmware lacks 0x90A9; using one-time pairing bind for this OTA. "
-                "Future upgrades on the new firmware will preserve phone pairing.",
-                file=sys.stderr,
-            )
-    _run_ota_flash(
+    skip_handshake = _flash_ota_with_auth(
         res.ota_bin,
         address=args.address,
-        authkey=authkey,
-        key=session_key,
-        skip_handshake=skip_handshake,
+        authkey=args.authkey,
+        key=args.key,
         dry_run=args.dry_run,
         stop_after_a040=args.stop_after_a040,
         pace=args.pace,
@@ -425,6 +460,7 @@ def parser():
         sub = commands.add_parser(cmd_name, help=help_text)
         if cmd_name == "flash":
             sub.add_argument("--image", type=Path, default=Path("target/fw-vis.bin"))
+            sub.add_argument("--ui", type=Path, help="Optional vis-ui.wp2app package to install after OTA reboot")
         else:
             sub.add_argument("-u", "--update", action="store_true",
                              help="Pull and build the latest firmware instead of matching the watch's current stub or cached build")
@@ -451,7 +487,7 @@ def parser():
         ("status", cmd_status, "Query stub version and installed UI package"),
     ):
         sub = commands.add_parser(name, help=help_text)
-        target = sub.add_mutually_exclusive_group(required=True)
+        target = sub.add_mutually_exclusive_group()
         target.add_argument("--hci-port", type=int)
         target.add_argument("--address")
         if name == "install":
