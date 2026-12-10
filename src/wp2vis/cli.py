@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import json
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -97,7 +98,7 @@ async def with_watch(args, action):
     transport = blegatt.gatt_over_ble(args.address) if args.address else h4.gatt_over_h4(args.hci_port)
     async with transport as gatt:
         session = link.Session()
-        await session.handshake(gatt)
+        await session.connect_preferred(gatt, allow_bind=True)
         return await action(session)
 
 
@@ -106,19 +107,43 @@ async def _detect_watch_stub(address: str | None = None, hci_port: int | None = 
     try:
         async with transport as gatt:
             session = link.Session()
-            await session.handshake(gatt)
-            auth_hex = session.authkey.hex() if session.authkey else None
-            return (await install.stub(session)).version, auth_hex
+            await session.connect_preferred(gatt, allow_bind=False)
+            return (await install.stub(session)).version, None
     except (TimeoutError, ValueError) as error:
         if "no session" in str(error) or isinstance(error, TimeoutError):
             return None, None
         raise
 
 
+async def _prepare_ota_auth(address: str | None) -> tuple[str | None, str | None]:
+    """Prefer ephemeral RAM session key via Channel K (0x90A9) so Nothing X pairing stays untouched.
+    Falls back to 0x8047 bind only when the running firmware does not yet support 0x90A9."""
+    ota_key = os.urandom(16)
+    try:
+        async with blegatt.gatt_over_ble(address) as gatt:
+            session = link.Session()
+            used_k = await session.connect_preferred(gatt, allow_bind=True)
+            if used_k and await install.set_ota_key(session, ota_key):
+                return None, ota_key.hex()
+            if session.authkey:
+                return session.authkey.hex(), None
+            await session._bind_after_attach()
+            return (session.authkey.hex() if session.authkey else None), None
+    except (TimeoutError, ValueError):
+        return None, None
+
+
 def _run_ota_flash(image: Path, *, address: str | None = None, authkey: str | None = None,
-                   key: str | None = None, dry_run: bool = False, stop_after_a040: bool = False,
+                   key: str | None = None, skip_handshake: bool = False,
+                   dry_run: bool = False, stop_after_a040: bool = False,
                    pace: float = 0.0, pipeline: int = 4) -> None:
     from cmf_watch_utils import ota_client
+
+    class _ChannelKOta(ota_client.Ota):
+        async def handshake(self):
+            self.key = bytes.fromhex(self.args.key)
+            self.log("using Channel K ephemeral OTA session key (phone pairing preserved)")
+
     ns = argparse.Namespace(
         image=str(image),
         address=address,
@@ -133,7 +158,7 @@ def _run_ota_flash(image: Path, *, address: str | None = None, authkey: str | No
         stop_after_a040=stop_after_a040,
         verbose=False,
     )
-    ota = ota_client.Ota(ns)
+    ota = _ChannelKOta(ns) if skip_handshake else ota_client.Ota(ns)
     asyncio.run(ota.run())
     if not dry_run and not stop_after_a040 and not ota.end_sent:
         raise ValueError("OTA transfer did not complete with 0x9041 END")
@@ -147,7 +172,7 @@ async def _install_after_reboot(address: str | None, ui_data: bytes, loader_data
         try:
             async with blegatt.gatt_over_ble(address, timeout=15.0) as gatt:
                 session = link.Session()
-                await session.handshake(gatt)
+                await session.connect_preferred(gatt, allow_bind=True)
                 if loader_data is not None:
                     await install.upload(session, install.UI_SLOT, loader_data)
                 return await install.install(session, ui_data)
@@ -216,11 +241,18 @@ def cmd_build(args):
 
 
 def cmd_flash(args):
+    authkey = args.authkey
+    session_key = args.key
+    skip_handshake = False
+    if not authkey and not session_key:
+        authkey, session_key = asyncio.run(_prepare_ota_auth(args.address))
+        skip_handshake = session_key is not None
     _run_ota_flash(
         args.image,
         address=args.address,
-        authkey=args.authkey,
-        key=args.key,
+        authkey=authkey,
+        key=session_key,
+        skip_handshake=skip_handshake,
         dry_run=args.dry_run,
         stop_after_a040=args.stop_after_a040,
         pace=args.pace,
@@ -229,7 +261,7 @@ def cmd_flash(args):
 
 
 def cmd_upgrade(args):
-    watch_stub, detected_authkey = asyncio.run(_detect_watch_stub(args.address))
+    watch_stub, _ = asyncio.run(_detect_watch_stub(args.address))
     res = None
     if not args.update:
         res = sdk.find_cached_build(
@@ -254,11 +286,24 @@ def cmd_upgrade(args):
         )
     else:
         print(f"Using cached build for stub {res.stub_version} ({res.sdk_commit[:7]})", file=sys.stderr)
+    authkey = args.authkey
+    session_key = args.key
+    skip_handshake = False
+    if not authkey and not session_key:
+        authkey, session_key = asyncio.run(_prepare_ota_auth(args.address))
+        skip_handshake = session_key is not None
+        if not skip_handshake:
+            print(
+                "Note: watch firmware lacks 0x90A9; using one-time pairing bind for this OTA. "
+                "Future upgrades on the new firmware will preserve phone pairing.",
+                file=sys.stderr,
+            )
     _run_ota_flash(
         res.ota_bin,
         address=args.address,
-        authkey=args.authkey or detected_authkey,
-        key=args.key,
+        authkey=authkey,
+        key=session_key,
+        skip_handshake=skip_handshake,
         dry_run=args.dry_run,
         stop_after_a040=args.stop_after_a040,
         pace=args.pace,
@@ -273,6 +318,7 @@ def cmd_upgrade(args):
         "upgraded": True,
         "updated": args.update,
         "cached": res.cached,
+        "pairing_preserved": skip_handshake,
         "sdk_ref": res.sdk_ref,
         "sdk_commit": res.sdk_commit,
         "stub_version": res.stub_version,

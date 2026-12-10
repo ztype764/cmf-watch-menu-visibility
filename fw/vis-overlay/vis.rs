@@ -13,6 +13,7 @@ pub const VIS_RAM: u32 = 0x3871_FCC0;
 pub const VIS_MAGIC: u32 = 0x5750_3256; // "WP2V"
 pub const VIEW_ID: u16 = 0xF1;
 pub const VIS_SLOT: u8 = 0xFD;
+pub const OTA_KEY: u16 = 0x90A9;
 
 pub const DIR: &[u8] = b"/NAND:/wp2vis\0";
 pub const UI_PATH: &[u8] = b"/NAND:/wp2vis/V.pkg\0";
@@ -51,6 +52,10 @@ pub fn boot_init() {
     let v = vis_ram();
     unsafe { core::ptr::write_bytes(v as *mut VisRam, 0, 1) };
     v.magic = VIS_MAGIC;
+}
+
+pub fn set_ota_session_key(key: &[u8]) {
+    unsafe { core::ptr::copy_nonoverlapping(key.as_ptr(), wp2_core::stock::SESSION_KEY as *mut u8, 16) };
 }
 
 pub fn ui_path(tmp: bool) -> &'static [u8] {

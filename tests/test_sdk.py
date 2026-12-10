@@ -113,6 +113,7 @@ class SdkOverlayTest(unittest.TestCase):
 
             with (
                 mock.patch.object(cli, "_detect_watch_stub", side_effect=fake_detect),
+                mock.patch.object(cli, "_prepare_ota_auth", return_value=(None, "ab" * 16)),
                 mock.patch.object(cli.sdk, "build_merged", return_value=fresh_res) as build_mock,
                 mock.patch.object(cli, "_run_ota_flash") as flash_mock,
                 mock.patch.object(cli, "_install_after_reboot", side_effect=fake_install),
@@ -123,6 +124,9 @@ class SdkOverlayTest(unittest.TestCase):
                 build_mock.assert_not_called()
                 flash_mock.assert_called_once()
                 self.assertEqual(flash_mock.call_args.args[0], cached_res.ota_bin)
+                self.assertEqual(flash_mock.call_args.kwargs["key"], "ab" * 16)
+                self.assertIsNone(flash_mock.call_args.kwargs["authkey"])
+                self.assertTrue(flash_mock.call_args.kwargs["skip_handshake"])
 
                 # With -u: ignores cache and pulls latest (watch_stub=None, fetch=True)
                 flash_mock.reset_mock()
@@ -131,3 +135,31 @@ class SdkOverlayTest(unittest.TestCase):
                 self.assertIsNone(build_mock.call_args.kwargs["watch_stub"])
                 self.assertTrue(build_mock.call_args.kwargs["fetch"])
                 flash_mock.assert_called_once()
+                self.assertTrue(flash_mock.call_args.kwargs["skip_handshake"])
+
+    def test_upgrade_falls_back_to_bind_when_ota_key_unsupported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp)
+            cached_res = _write_fake_build(target, stub_version=10, sdk_ref="stub-v10")
+
+            async def fake_detect(_addr=None, _hci=None):
+                return 10, None
+
+            async def fake_install(_addr, _ui, _loader):
+                return 0xFD
+
+            with (
+                mock.patch.object(cli, "_detect_watch_stub", side_effect=fake_detect),
+                mock.patch.object(cli, "_prepare_ota_auth", return_value=("cd" * 16, None)),
+                mock.patch.object(cli.sdk, "build_merged") as build_mock,
+                mock.patch.object(cli, "_run_ota_flash") as flash_mock,
+                mock.patch.object(cli, "_install_after_reboot", side_effect=fake_install),
+                mock.patch.object(cli.time, "sleep"),
+            ):
+                cli.main(["upgrade", "--address", "AA:BB:CC:DD:EE:FF", "--output-dir", str(target)])
+                build_mock.assert_not_called()
+                flash_mock.assert_called_once()
+                self.assertEqual(flash_mock.call_args.args[0], cached_res.ota_bin)
+                self.assertEqual(flash_mock.call_args.kwargs["authkey"], "cd" * 16)
+                self.assertIsNone(flash_mock.call_args.kwargs["key"])
+                self.assertFalse(flash_mock.call_args.kwargs["skip_handshake"])

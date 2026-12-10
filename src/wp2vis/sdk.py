@@ -323,8 +323,13 @@ def apply_overlay(work: Path) -> None:
     _replace_once(applist, _APPLIST_CHAIN_OLD, _APPLIST_CHAIN_NEW)
     _replace_once(applist, _APPLIST_CLICKED_OLD, _APPLIST_CLICKED_NEW)
 
-    # 4. ble.rs: add VIS_SLOT (0xFD) for /NAND:/wp2vis/V.pkg alongside LOADER_SLOT (0xFF)
+    # 4. ble.rs: add VIS_SLOT (0xFD) for /NAND:/wp2vis/V.pkg and OTA_KEY (0x90A9) over Channel K
     ble = stub_src / "ble.rs"
+    _replace_once(
+        ble,
+        "    if rc != 0 || c1 != 0xFFFF || !(INFO..=PUSH).contains(&c2) {\n",
+        "    if rc != 0 || c1 != 0xFFFF || !(INFO..=crate::vis::OTA_KEY).contains(&c2) {\n",
+    )
     _replace_once(
         ble,
         "fn busy(ram: &StubRam, slot: u8) -> bool {\n"
@@ -353,7 +358,19 @@ def apply_overlay(work: Path) -> None:
         "    }\n"
         "}",
     )
-    _replace_once(ble, "    match parse(c2, payload) {\n", "    match vis_parse(c2, payload) {\n")
+    _replace_once(
+        ble,
+        "    match parse(c2, payload) {\n",
+        "    if c2 == crate::vis::OTA_KEY {\n"
+        "        return if ram.chan_mode == 1 && payload.len() == 16 {\n"
+        "            crate::vis::set_ota_session_key(payload);\n"
+        "            status(out, Status::Ok)\n"
+        "        } else {\n"
+        "            status(out, Status::BadRequest)\n"
+        "        };\n"
+        "    }\n"
+        "    match vis_parse(c2, payload) {\n",
+    )
     _replace_once(
         ble,
         "        Ok(Request::Delete(slot)) => {\n"

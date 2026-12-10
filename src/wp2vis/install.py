@@ -11,7 +11,7 @@ MAX_DATA = 128
 VIS_SLOT = 0xFD
 STUB_SLOT = 0xFE
 UI_SLOT = 0xFF
-INFO, BEGIN, DATA, END, DELETE = 0x90A0, 0x90A1, 0x90A2, 0x90A3, 0x90A4
+INFO, BEGIN, DATA, END, DELETE, OTA_KEY = 0x90A0, 0x90A1, 0x90A2, 0x90A3, 0x90A4, 0x90A9
 
 
 class Status(enum.IntEnum):
@@ -112,3 +112,14 @@ async def remove(s, slot: int | None = None) -> int:
         slot = await detect_slot(s)
     await _call(s, DELETE, bytes([slot]))
     return slot
+
+
+async def set_ota_key(s, ota_key: bytes) -> bool:
+    """Inject an ephemeral 16-byte RAM session key over Channel K for OTA without touching NVRAM pairing."""
+    if len(ota_key) != 16:
+        raise ValueError("OTA session key must be 16 bytes")
+    try:
+        reply = await s.request(SYSTEM, OTA_KEY, ota_key, OTA_KEY | 0xA000, timeout=2.0)
+    except TimeoutError:
+        return False
+    return reply[:1] == bytes([Status.OK])

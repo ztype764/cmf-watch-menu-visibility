@@ -76,6 +76,11 @@ def authkey(rnd1: bytes, rnd2: bytes, secret: bytes) -> bytes:
     return hashlib.sha256(rnd1 + rnd2 + secret).digest()[:16]
 
 
+def channel_key(secret_hex: str) -> bytes:
+    """Channel key K (NVRAM APP_SECRET): leaves the watch's paired authkey and Nothing X untouched."""
+    return bytes.fromhex(secret_hex)
+
+
 def session_key(nonce: bytes, auth: bytes) -> bytes:
     return hashlib.sha256(nonce[:16] + auth).digest()[:16]
 
@@ -166,10 +171,19 @@ class Session:
             self.key = None
             return False
 
-    async def handshake(self, gatt, attempts: int = 3, key: bytes | None = None) -> None:
-        await self.attach(gatt)
-        if key and await self.resume(key):
-            return
+    async def open_channel(self, gatt) -> None:
+        """Open Channel K without running 0x8047 so the phone's Nothing X pairing stays intact."""
+        if self.gatt is None:
+            await self.attach(gatt)
+        for attempt in range(3):
+            try:
+                self.key = channel_key(await self._shell_value("GETSECRET"))
+                return
+            except TimeoutError:
+                if attempt == 2:
+                    raise
+
+    async def _bind_after_attach(self, attempts: int = 3) -> None:
         secret = bytes.fromhex(await self._shell_value("GETSECRET"))
         for _ in range(attempts):
             try:
@@ -185,3 +199,23 @@ class Session:
             except TimeoutError:
                 continue
         raise ValueError("no session: bind popup confirmed during handshake or firmware lacks visibility stub")
+
+    async def connect_preferred(self, gatt, *, allow_bind: bool = True, attempts: int = 3) -> bool:
+        """Prefer Channel K (preserves phone pairing); fall back to 0x8047 bind only if Channel K is absent.
+        Returns True if connected via Channel K, False if bound via 0x8047."""
+        await self.open_channel(gatt)
+        try:
+            await self.request(SYSTEM, STUB_INFO, b"\xfe", STUB_INFO | 0xA000, timeout=2.0)
+            return True
+        except TimeoutError:
+            self.key = None
+            if not allow_bind:
+                raise
+        await self._bind_after_attach(attempts=attempts)
+        return False
+
+    async def handshake(self, gatt, attempts: int = 3, key: bytes | None = None) -> None:
+        await self.attach(gatt)
+        if key and await self.resume(key):
+            return
+        await self._bind_after_attach(attempts=attempts)

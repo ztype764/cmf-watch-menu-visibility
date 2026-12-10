@@ -1,21 +1,28 @@
 import struct
 import unittest
-import zlib
+from unittest import mock
 
-from wp2vis import install, package
+from wp2vis import install, link, package
 
 
 class FakeSession:
-    def __init__(self, *, stub_ver=(1, 0), supports_vis_slot=False):
+    def __init__(self, *, stub_ver=(1, 0), supports_vis_slot=False, supports_ota_key=True):
         self.stub_ver = stub_ver
         self.supports_vis_slot = supports_vis_slot
+        self.supports_ota_key = supports_ota_key
+        self.ota_key = None
         self.stored = {}
         self.calls = []
 
-    async def request(self, c1, c2, payload, expect):
+    async def request(self, c1, c2, payload, expect, **_kwargs):
         self.calls.append((c2, payload))
         if c2 == install.INFO and payload == bytes([install.STUB_SLOT]):
             return bytes([install.Status.OK]) + struct.pack("<IB", *self.stub_ver)
+        if c2 == install.OTA_KEY:
+            if not self.supports_ota_key:
+                raise TimeoutError()
+            self.ota_key = payload
+            return bytes([install.Status.OK])
         if c2 == install.INFO:
             slot = payload[0]
             if slot == install.VIS_SLOT and not self.supports_vis_slot:
@@ -77,3 +84,45 @@ class InstallTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "wp2vis upgrade"):
             await install.install(s, pkg)
         self.assertEqual(s.stored, {})
+
+    async def test_set_ota_key_ok_and_timeout(self):
+        s = FakeSession(stub_ver=(11, 0), supports_vis_slot=True, supports_ota_key=True)
+        self.assertTrue(await install.set_ota_key(s, b"\x42" * 16))
+        self.assertEqual(s.ota_key, b"\x42" * 16)
+
+        old = FakeSession(stub_ver=(10, 0), supports_vis_slot=True, supports_ota_key=False)
+        self.assertFalse(await install.set_ota_key(old, b"\x42" * 16))
+
+    async def test_connect_preferred_uses_channel_k_without_bind(self):
+        s = link.Session()
+        secret = "11" * 16
+        with (
+            mock.patch.object(s, "attach") as attach_mock,
+            mock.patch.object(s, "_shell_value", return_value=secret),
+            mock.patch.object(s, "request", return_value=b"\x00" + struct.pack("<IB", 11, 0)) as req_mock,
+            mock.patch.object(s, "_bind_after_attach") as bind_mock,
+        ):
+            async def fake_attach(gatt):
+                s.gatt = gatt
+            attach_mock.side_effect = fake_attach
+            used_channel_k = await s.connect_preferred(object())
+            self.assertTrue(used_channel_k)
+            self.assertEqual(s.key, bytes.fromhex(secret))
+            req_mock.assert_awaited_once()
+            bind_mock.assert_not_called()
+
+    async def test_connect_preferred_falls_back_to_bind_on_timeout(self):
+        s = link.Session()
+        secret = "22" * 16
+        with (
+            mock.patch.object(s, "attach") as attach_mock,
+            mock.patch.object(s, "_shell_value", return_value=secret),
+            mock.patch.object(s, "request", side_effect=TimeoutError()),
+            mock.patch.object(s, "_bind_after_attach") as bind_mock,
+        ):
+            async def fake_attach(gatt):
+                s.gatt = gatt
+            attach_mock.side_effect = fake_attach
+            used_channel_k = await s.connect_preferred(object())
+            self.assertFalse(used_channel_k)
+            bind_mock.assert_awaited_once()
