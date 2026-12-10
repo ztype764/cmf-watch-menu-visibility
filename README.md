@@ -36,7 +36,10 @@ To detect your watch's current stub version (e.g. `stub10`), pull the matching/l
 
 ```bash
 uv run wp2vis scan --show-address
+# Reuses a cached build for your watch's current stub version (or builds it once if missing):
 uv run wp2vis upgrade --address <WATCH_ADDR>
+# Pull and build the latest upstream firmware before flashing:
+uv run wp2vis upgrade -u --address <WATCH_ADDR>
 ```
 wp2vis is non destructive to app-loader, flashing wp2vis patched fw will not remove apps or appsloader
 

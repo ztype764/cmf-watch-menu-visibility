@@ -230,16 +230,30 @@ def cmd_flash(args):
 
 def cmd_upgrade(args):
     watch_stub, detected_authkey = asyncio.run(_detect_watch_stub(args.address))
-    res = sdk.build_merged(
-        output_dir=args.output_dir,
-        sdk_ref=args.sdk_ref,
-        watch_stub=watch_stub,
-        fetch=not args.no_fetch,
-        weak=args.weak,
-        motor=args.motor,
-        version_code=args.version_code,
-        ui_version=args.ui_version,
-    )
+    res = None
+    if not args.update:
+        res = sdk.find_cached_build(
+            output_dir=args.output_dir,
+            watch_stub=watch_stub,
+            sdk_ref=args.sdk_ref,
+            weak=args.weak,
+            motor=args.motor,
+            version_code=args.version_code,
+            ui_version=args.ui_version,
+        )
+    if res is None:
+        res = sdk.build_merged(
+            output_dir=args.output_dir,
+            sdk_ref=args.sdk_ref,
+            watch_stub=None if args.update else watch_stub,
+            fetch=True if args.update else not args.no_fetch,
+            weak=args.weak,
+            motor=args.motor,
+            version_code=args.version_code,
+            ui_version=args.ui_version,
+        )
+    else:
+        print(f"Using cached build for stub {res.stub_version} ({res.sdk_commit[:7]})", file=sys.stderr)
     _run_ota_flash(
         res.ota_bin,
         address=args.address,
@@ -257,6 +271,8 @@ def cmd_upgrade(args):
     slot = asyncio.run(_install_after_reboot(args.address, res.ui_pkg.read_bytes(), loader_data))
     print(json.dumps({
         "upgraded": True,
+        "updated": args.update,
+        "cached": res.cached,
         "sdk_ref": res.sdk_ref,
         "sdk_commit": res.sdk_commit,
         "stub_version": res.stub_version,
@@ -364,7 +380,9 @@ def parser():
         if cmd_name == "flash":
             sub.add_argument("--image", type=Path, default=Path("target/fw-vis.bin"))
         else:
-            sub.add_argument("--sdk-ref", help="Git ref in cmf-watch-sdk (default: match watch stub or main)")
+            sub.add_argument("-u", "--update", action="store_true",
+                             help="Pull and build the latest firmware instead of matching the watch's current stub or cached build")
+            sub.add_argument("--sdk-ref", help="Git ref in cmf-watch-sdk (default: match watch stub, or latest with -u)")
             sub.add_argument("--no-fetch", action="store_true")
             sub.add_argument("--weak", type=int, default=350, metavar="PERMILLE")
             sub.add_argument("--motor", type=int, default=1000, metavar="PERMILLE")

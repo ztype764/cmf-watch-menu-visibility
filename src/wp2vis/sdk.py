@@ -1,6 +1,8 @@
 """Build merged firmware by overlaying Menu Visibility onto a git ref of cmf-watch-sdk."""
 
 from dataclasses import dataclass
+import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -13,6 +15,7 @@ from . import firmware, package, paths
 
 SDK_REPO_URL = "https://github.com/cmf-tech-community/cmf-watch-sdk"
 OVERLAY_VIS_RS = paths.ROOT / "fw" / "vis-overlay" / "vis.rs"
+BUILD_META_FILE = "build-meta.json"
 
 _APPLIST_OLD = """\
 pub extern "C" fn wp2_applist_layout(view: *mut u8) -> i32 {
@@ -128,6 +131,91 @@ class BuildResult:
     ota_bin: Path
     ui_pkg: Path
     loader_pkg: Path
+    cached: bool = False
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(1 << 20):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def overlay_fingerprint() -> str:
+    h = hashlib.sha256()
+    watch_paths = [
+        Path(__file__).resolve(),
+        OVERLAY_VIS_RS,
+        *sorted((paths.ROOT / "fw" / "vis-core" / "src").glob("*.rs")),
+        *sorted((paths.ROOT / "fw" / "vis-ui" / "src").glob("*.rs")),
+    ]
+    for p in watch_paths:
+        if p.is_file():
+            h.update(p.name.encode("utf-8"))
+            h.update(b"\0")
+            h.update(p.read_bytes())
+            h.update(b"\0")
+    return h.hexdigest()
+
+
+def find_cached_build(
+    output_dir: Path | None = None,
+    *,
+    watch_stub: int | None = None,
+    sdk_ref: str | None = None,
+    weak: int = 350,
+    motor: int = 1000,
+    version_code: int | None = None,
+    temp_only: bool = False,
+    ui_version: int = 1,
+) -> BuildResult | None:
+    target_dir = (output_dir or paths.ROOT / "target").resolve()
+    meta_path = target_dir / BUILD_META_FILE
+    if not meta_path.is_file():
+        return None
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if watch_stub is not None and meta.get("stub_version") != watch_stub:
+        return None
+    if sdk_ref is not None and meta.get("sdk_ref") != sdk_ref:
+        return None
+    if (
+        meta.get("weak") != weak
+        or meta.get("motor") != motor
+        or meta.get("temp_only", False) != temp_only
+        or meta.get("ui_version") != ui_version
+        or meta.get("overlay_sha256") != overlay_fingerprint()
+    ):
+        return None
+    if version_code is not None and meta.get("version_code") != version_code:
+        return None
+    app_bin = target_dir / "app-vis.bin"
+    ota_bin = target_dir / "fw-vis.bin"
+    ui_pkg = target_dir / "vis-ui.wp2app"
+    loader_pkg = target_dir / "loader.wp2app"
+    checks = (
+        (app_bin, "app_vis_sha256"),
+        (ota_bin, "fw_vis_sha256"),
+        (ui_pkg, "vis_ui_sha256"),
+        (loader_pkg, "loader_sha256"),
+    )
+    for file_path, key in checks:
+        expected = meta.get(key)
+        if not file_path.is_file() or not expected or _sha256_file(file_path) != expected:
+            return None
+    return BuildResult(
+        sdk_ref=str(meta["sdk_ref"]),
+        sdk_commit=str(meta["sdk_commit"]),
+        stub_version=int(meta["stub_version"]),
+        app_bin=app_bin,
+        ota_bin=ota_bin,
+        ui_pkg=ui_pkg,
+        loader_pkg=loader_pkg,
+        cached=True,
+    )
 
 
 def find_sdk(*, allow_clone: bool = True, repo_url: str = SDK_REPO_URL) -> Path:
@@ -152,6 +240,9 @@ def find_sdk(*, allow_clone: bool = True, repo_url: str = SDK_REPO_URL) -> Path:
 
 def _git(cwd: Path, *args: str) -> str:
     res = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    if res.returncode != 0 and ("schannel" in res.stderr or "SEC_E_UNTRUSTED_ROOT" in res.stderr):
+        res = subprocess.run(["git", "-c", "http.sslBackend=openssl", *args], cwd=cwd,
+                             capture_output=True, text=True)
     if res.returncode != 0:
         raise ValueError(f"git {' '.join(args)} failed: {res.stderr.strip() or res.stdout.strip()}")
     return res.stdout.strip()
@@ -537,6 +628,23 @@ def build_merged(
                            capture_output=True, text=True)
             subprocess.run(["git", "worktree", "prune"], cwd=sdk_dir, capture_output=True, text=True)
 
+    meta = {
+        "sdk_ref": ref,
+        "sdk_commit": commit,
+        "stub_version": stub_ver,
+        "weak": weak,
+        "motor": motor,
+        "version_code": version_code,
+        "temp_only": temp_only,
+        "ui_version": ui_version,
+        "overlay_sha256": overlay_fingerprint(),
+        "app_vis_sha256": _sha256_file(app_bin),
+        "fw_vis_sha256": _sha256_file(ota_bin),
+        "vis_ui_sha256": _sha256_file(ui_pkg),
+        "loader_sha256": _sha256_file(loader_pkg),
+    }
+    (target_dir / BUILD_META_FILE).write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+
     return BuildResult(
         sdk_ref=ref,
         sdk_commit=commit,
@@ -545,4 +653,5 @@ def build_merged(
         ota_bin=ota_bin,
         ui_pkg=ui_pkg,
         loader_pkg=loader_pkg,
+        cached=False,
     )
