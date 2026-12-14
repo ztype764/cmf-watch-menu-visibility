@@ -43,6 +43,39 @@ _APPLIST_LABEL_NEW = (
 )
 
 _APPLIST_CHAIN_OLD = """\
+unsafe fn add_row(data: *mut u8) {
+    let cont = unsafe { *(data.add(4) as *const Obj) };
+    if cont.is_null() || unsafe { *data.add(8) } != ROWS || stock!(OBJ_GET_CHILD_CNT, fn(Obj) -> u32)(cont) != ROWS as u32 {
+        return;
+    }
+    let Some((block, dsc)) = icon_block() else { return };
+
+    // The row stays the last child: the stock fisheye walks children 0..24 and must keep seeing the stock rows.
+    let get_child = stock!(OBJ_GET_CHILD, fn(Obj, i32) -> Obj);
+    let align_to = stock!(OBJ_ALIGN_TO, fn(Obj, Obj, u32, i32, i32) -> ());
+    let add_flag = stock!(OBJ_ADD_FLAG, fn(Obj, u32) -> ());
+    let set_size = stock!(OBJ_SET_SIZE, fn(Obj, i32, i32) -> ());
+    let add_cb = stock!(OBJ_ADD_EVENT_CB, fn(Obj, extern "C" fn(*mut u8), u32, *mut u8) -> *mut u8);
+    let row = stock!(OBJ_CREATE, fn(Obj) -> Obj)(cont);
+    let img = if row.is_null() { row } else { stock!(VIMG_CREATE, fn(Obj) -> Obj)(row) };
+    if img.is_null() {
+        unsafe { heap::free(RES, block) };
+        return;
+    }
+    add_cb(img, freed, DELETE, block);
+    set_size(row, 0x18A, ICON as i32);
+    add_cb(row, clicked, SHORT_CLICKED, core::ptr::null_mut());
+    stock!(OBJ_ALIGN, fn(Obj, u32, i32, i32) -> ())(row, ALIGN_TOP_LEFT, 0x10, 0x50);
+    add_flag(img, EVENT_BUBBLE);
+    stock!(VIMG_SET_SRC, fn(Obj, *const ImgDsc) -> ())(img, dsc);
+    let lab = stock!(VLABEL_CREATE, fn(Obj) -> Obj)(row);
+    set_size(lab, 0x172 - ICON as i32, unsafe { *(data.add(0x214) as *const i32) });
+    stock!(OBJ_ADD_STYLE, fn(Obj, *mut u8, u32) -> ())(lab, unsafe { data.add(0x200) }, 0);
+    stock!(VLABEL_SET_LONG_MODE, fn(Obj, u32) -> ())(lab, 3);
+    stock!(VLABEL_SET_TEXT, fn(Obj, *const TextRec) -> ())(lab, &LABEL);
+    add_flag(lab, EVENT_BUBBLE);
+    align_to(lab, img, OUT_RIGHT_MID, 0x18, 0);
+
     let mut prev = row;
     for i in 0..ROWS as i32 {
         let r = get_child(cont, i);
@@ -50,11 +83,66 @@ _APPLIST_CHAIN_OLD = """\
         prev = r;
     }
     add_cb(cont, fisheye, SCROLL, row);
-    stock!(EVENT_SEND, fn(Obj, u32, *mut u8) -> u32)(cont, SCROLL, core::ptr::null_mut());"""
+    stock!(EVENT_SEND, fn(Obj, u32, *mut u8) -> u32)(cont, SCROLL, core::ptr::null_mut());
+}"""
 
 _APPLIST_CHAIN_NEW = """\
-    let vis_row = unsafe { add_vis_row(cont, data, row, &align_to, &add_flag, &set_size, &add_cb) };
-    let mut prev = vis_row;
+#[inline(never)]
+unsafe fn make_row(
+    cont: Obj,
+    data: *mut u8,
+    label: &'static TextRec,
+    on_click: extern "C" fn(*mut u8),
+    draw: fn(&mut [u8]),
+) -> Option<Obj> {
+    let (block, dsc) = image_block(ICON, |px| {
+        draw(px);
+        true
+    })?;
+    let add_flag = stock!(OBJ_ADD_FLAG, fn(Obj, u32) -> ());
+    let set_size = stock!(OBJ_SET_SIZE, fn(Obj, i32, i32) -> ());
+    let add_cb = stock!(OBJ_ADD_EVENT_CB, fn(Obj, extern "C" fn(*mut u8), u32, *mut u8) -> *mut u8);
+    let row = stock!(OBJ_CREATE, fn(Obj) -> Obj)(cont);
+    let img = if row.is_null() { row } else { stock!(VIMG_CREATE, fn(Obj) -> Obj)(row) };
+    if img.is_null() {
+        unsafe { heap::free(RES, block) };
+        return None;
+    }
+    add_cb(img, freed, DELETE, block);
+    set_size(row, 0x18A, ICON as i32);
+    add_cb(row, on_click, SHORT_CLICKED, core::ptr::null_mut());
+    add_flag(img, EVENT_BUBBLE);
+    stock!(VIMG_SET_SRC, fn(Obj, *const ImgDsc) -> ())(img, dsc);
+    let lab = stock!(VLABEL_CREATE, fn(Obj) -> Obj)(row);
+    set_size(lab, 0x172 - ICON as i32, unsafe { *(data.add(0x214) as *const i32) });
+    stock!(OBJ_ADD_STYLE, fn(Obj, *mut u8, u32) -> ())(lab, unsafe { data.add(0x200) }, 0);
+    stock!(VLABEL_SET_LONG_MODE, fn(Obj, u32) -> ())(lab, 3);
+    stock!(VLABEL_SET_TEXT, fn(Obj, *const TextRec) -> ())(lab, label);
+    add_flag(lab, EVENT_BUBBLE);
+    stock!(OBJ_ALIGN_TO, fn(Obj, Obj, u32, i32, i32) -> ())(lab, img, OUT_RIGHT_MID, 0x18, 0);
+    Some(row)
+}
+
+unsafe fn add_row(data: *mut u8) {
+    let cont = unsafe { *(data.add(4) as *const Obj) };
+    if cont.is_null() || unsafe { *data.add(8) } != ROWS || stock!(OBJ_GET_CHILD_CNT, fn(Obj) -> u32)(cont) != ROWS as u32 {
+        return;
+    }
+    let Some(row) = (unsafe { make_row(cont, data, &LABEL, clicked, draw_icon) }) else { return };
+    stock!(OBJ_ALIGN, fn(Obj, u32, i32, i32) -> ())(row, ALIGN_TOP_LEFT, 0x10, 0x50);
+
+    // The row stays the last child: the stock fisheye walks children 0..24 and must keep seeing the stock rows.
+    let get_child = stock!(OBJ_GET_CHILD, fn(Obj, i32) -> Obj);
+    let align_to = stock!(OBJ_ALIGN_TO, fn(Obj, Obj, u32, i32, i32) -> ());
+    let add_flag = stock!(OBJ_ADD_FLAG, fn(Obj, u32) -> ());
+    let add_cb = stock!(OBJ_ADD_EVENT_CB, fn(Obj, extern "C" fn(*mut u8), u32, *mut u8) -> *mut u8);
+    let mut prev = if let Some(vis_row) = unsafe { make_row(cont, data, &VIS_LABEL, vis_clicked, crate::vis::draw_icon) } {
+        align_to(vis_row, row, OUT_BOTTOM_LEFT, 0, 8);
+        add_cb(cont, fisheye, SCROLL, vis_row);
+        vis_row
+    } else {
+        row
+    };
     for i in 0..ROWS as i32 {
         let r = get_child(cont, i);
         if crate::vis::stock_hidden(i as u32) {
@@ -65,14 +153,33 @@ _APPLIST_CHAIN_NEW = """\
         }
     }
     add_cb(cont, fisheye, SCROLL, row);
-    if vis_row != row {
-        add_cb(cont, fisheye, SCROLL, vis_row);
-    }
-    stock!(EVENT_SEND, fn(Obj, u32, *mut u8) -> u32)(cont, SCROLL, core::ptr::null_mut());"""
+    stock!(EVENT_SEND, fn(Obj, u32, *mut u8) -> u32)(cont, SCROLL, core::ptr::null_mut());
+}"""
 
 _APPLIST_CLICKED_OLD = """\
 extern "C" fn clicked(_e: *mut u8) {
     stock!(OPEN_VIEW, fn(u32, u32) -> i32)(0xF0, 0);
+}
+
+// Own artwork: a filled circle with a 2x2 grid of rounded squares, antialiased; distances in 1/16 px.
+fn draw_icon(out: &mut [u8]) {
+    const C: i32 = ICON as i32 * 8;
+    const SQ: i32 = 17 * 16;
+    const GAP: i32 = 6 * 16;
+    const R: i32 = 5 * 16;
+    for y in 0..ICON {
+        for x in 0..ICON {
+            let (px, py) = (x as i32 * 16 + 8 - C, y as i32 * 16 + 8 - C);
+            let circle = cover(isqrt(px * px + py * py) - C);
+            // each square's centre is (SQ + GAP) / 2 from the icon centre on both axes
+            let (qx, qy) = (px.abs() - (SQ + GAP) / 2, py.abs() - (SQ + GAP) / 2);
+            let (qx, qy) = (qx.abs() - (SQ / 2 - R), qy.abs() - (SQ / 2 - R));
+            let glyph = cover(isqrt(qx.max(0).pow(2) + qy.max(0).pow(2)) + qx.max(qy).min(0) - R);
+            let c = mix(CIRCLE, GLYPH, glyph);
+            let i = (y * ICON + x) * 3;
+            out[i..i + 3].copy_from_slice(&[c as u8, (c >> 8) as u8, (circle * 255 / 16) as u8]);
+        }
+    }
 }"""
 
 _APPLIST_CLICKED_NEW = """\
@@ -84,41 +191,37 @@ extern "C" fn vis_clicked(_e: *mut u8) {
     stock!(OPEN_VIEW, fn(u32, u32) -> i32)(u32::from(crate::vis::VIEW_ID), 0);
 }
 
-unsafe fn add_vis_row(
-    cont: Obj,
-    data: *mut u8,
-    apps_row: Obj,
-    align_to: &extern "C" fn(Obj, Obj, u32, i32, i32),
-    add_flag: &extern "C" fn(Obj, u32),
-    set_size: &extern "C" fn(Obj, i32, i32),
-    add_cb: &extern "C" fn(Obj, extern "C" fn(*mut u8), u32, *mut u8) -> *mut u8,
-) -> Obj {
-    let Some((block, dsc)) = image_block(ICON, |px| {
-        crate::vis::draw_icon(px);
-        true
-    }) else {
-        return apps_row;
-    };
-    let row = stock!(OBJ_CREATE, fn(Obj) -> Obj)(cont);
-    let img = if row.is_null() { row } else { stock!(VIMG_CREATE, fn(Obj) -> Obj)(row) };
-    if img.is_null() {
-        unsafe { heap::free(RES, block) };
-        return apps_row;
+fn apps_glyph(px: i32, py: i32) -> i32 {
+    const SQ: i32 = 17 * 16;
+    const GAP: i32 = 6 * 16;
+    const R: i32 = 5 * 16;
+    let (qx, qy) = (px.abs() - (SQ + GAP) / 2, py.abs() - (SQ + GAP) / 2);
+    let (qx, qy) = (qx.abs() - (SQ / 2 - R), qy.abs() - (SQ / 2 - R));
+    isqrt(qx.max(0).pow(2) + qy.max(0).pow(2)) + qx.max(qy).min(0) - R
+}
+
+// Own artwork: a filled circle with a 2x2 grid of rounded squares, antialiased; distances in 1/16 px.
+fn draw_icon(out: &mut [u8]) {
+    circle_icon(out, apps_glyph);
+}
+
+pub(crate) fn circle_icon(out: &mut [u8], glyph_d: fn(i32, i32) -> i32) {
+    const C: i32 = ICON as i32 * 8;
+    let mut p = out.as_mut_ptr();
+    for y in 0..ICON as i32 {
+        for x in 0..ICON as i32 {
+            let (px, py) = (x * 16 + 8 - C, y * 16 + 8 - C);
+            let circle = cover(isqrt(px * px + py * py) - C);
+            let glyph = cover(glyph_d(px, py));
+            let c = mix(CIRCLE, GLYPH, glyph);
+            unsafe {
+                p.write(c as u8);
+                p.add(1).write((c >> 8) as u8);
+                p.add(2).write((circle * 255 / 16) as u8);
+                p = p.add(3);
+            }
+        }
     }
-    add_cb(img, freed, DELETE, block);
-    set_size(row, 0x18A, ICON as i32);
-    add_cb(row, vis_clicked, SHORT_CLICKED, core::ptr::null_mut());
-    align_to(row, apps_row, OUT_BOTTOM_LEFT, 0, 8);
-    add_flag(img, EVENT_BUBBLE);
-    stock!(VIMG_SET_SRC, fn(Obj, *const ImgDsc) -> ())(img, dsc);
-    let lab = stock!(VLABEL_CREATE, fn(Obj) -> Obj)(row);
-    set_size(lab, 0x172 - ICON as i32, unsafe { *(data.add(0x214) as *const i32) });
-    stock!(OBJ_ADD_STYLE, fn(Obj, *mut u8, u32) -> ())(lab, unsafe { data.add(0x200) }, 0);
-    stock!(VLABEL_SET_LONG_MODE, fn(Obj, u32) -> ())(lab, 3);
-    stock!(VLABEL_SET_TEXT, fn(Obj, *const TextRec) -> ())(lab, &VIS_LABEL);
-    add_flag(lab, EVENT_BUBBLE);
-    align_to(lab, img, OUT_RIGHT_MID, 0x18, 0);
-    row
 }"""
 
 
@@ -306,22 +409,216 @@ def apply_overlay(work: Path) -> None:
         "    ram.version_magic = wp2_core::layout::VERSION_MAGIC;\n    vis::boot_init();\n",
     )
 
-    # 2. view.rs: dispatch view 0xF1 to vis::view_proc
+    # 2. view.rs: share PRELOAD/DELETE dispatch for view 0xF1 alongside loader/page views
     _replace_once(
         stub_src / "view.rs",
-        "pub extern \"C\" fn wp2_view_proc(view_id: u32, msg: u32, data: *mut c_void) -> i32 {\n",
         "pub extern \"C\" fn wp2_view_proc(view_id: u32, msg: u32, data: *mut c_void) -> i32 {\n"
-        "    if view_id == u32::from(crate::vis::VIEW_ID) {\n"
-        "        return crate::vis::view_proc(view_id, msg, data);\n"
-        "    }\n",
+        "    let ram = stub_ram();\n"
+        "    ram.trace[ram.trace_head as usize % ram.trace.len()] = (msg << 16) | view_id;\n"
+        "    ram.trace_head = ram.trace_head.wrapping_add(1);\n"
+        "    if msg != PRELOAD && ram.loader_state == 1 && u32::from(ram.loader_view) != view_id {\n"
+        "        return 0; // a view whose instance another view took over\n"
+        "    }\n"
+        "    if msg == FOCUS || msg == DEFOCUS {\n"
+        "        ram.loader_focus = (msg == FOCUS) as u8;\n"
+        "    }\n"
+        "    if msg == FOCUS && ram.reload != 0 && ram.loader_state == 1 {\n"
+        "        // a new loader or page app arrived while this page was behind the face (ble.rs `end`): drop the old instance\n"
+        "        // and load the new one as a PRELOAD would; its preload asks the stock for a fresh LAYOUT, which starts the app\n"
+        "        if wp2_view_proc(view_id, PRELOAD, core::ptr::null_mut()) < 0 {\n"
+        "            return REFUSE;\n"
+        "        }\n"
+        "    }\n"
+        "    if msg == PRELOAD {\n"
+        "        ram.reload = 0;\n"
+        "        ram.loader_view = view_id as u16;\n"
+        "        if ram.loader_state == 1 {\n"
+        "            // a second PRELOAD without DELETE: let the old instance free its framebuffer first\n"
+        "            loader(ram)(view_id, DELETE, core::ptr::null_mut());\n"
+        "        }\n"
+        "        release(ram);\n"
+        "        match load(LOADER_SLOT, &mut ram.load_file, &mut ram.load_scratch) {\n"
+        "            Ok((block, h)) => {\n"
+        "                ram.loader_block = block as u32;\n"
+        "                ram.loader_size = h.image_size;\n"
+        "                ram.loader_entry = h.entry;\n"
+        "                ram.loader_state = 1;\n"
+        "            }\n"
+        "            Err(e) => ram.loader_state = if e == E_NOMEM { 3 } else { 2 },\n"
+        "        }\n"
+        "    }\n"
+        "    if ram.loader_state != 1 {\n"
+        "        ram.launch = 0; // a widget tap must not start its app on a later, unrelated menu open\n"
+        "        return REFUSE;\n"
+        "    }\n"
+        "    ram.loader_active = 1;\n"
+        "    let rc = loader(ram)(view_id, msg, data);\n"
+        "    if msg == PRELOAD && rc < 0 {\n"
+        "        release(ram);\n"
+        "        ram.loader_state = 3;\n"
+        "        return REFUSE;\n"
+        "    }\n"
+        "    if msg == DELETE {\n"
+        "        ram.loader_focus = 0;\n"
+        "        release(ram);\n"
+        "        ram.loader_state = 0;\n"
+        "    }\n"
+        "    rc\n"
+        "}\n\n"
+        "fn loader(ram: &StubRam) -> Proc {\n"
+        "    unsafe { core::mem::transmute(((ram.loader_block + ram.loader_entry) | 1) as usize) }\n"
+        "}\n\n"
+        "fn release(ram: &mut StubRam) {\n"
+        "    unsafe { heap::free(RES, ram.loader_block as *mut u8) };\n"
+        "    ram.loader_block = 0;\n"
+        "    ram.loader_active = 0;\n"
+        "}",
+        "pub extern \"C\" fn wp2_view_proc(view_id: u32, msg: u32, data: *mut c_void) -> i32 {\n"
+        "    let ram = stub_ram();\n"
+        "    let vis = view_id == u32::from(crate::vis::VIEW_ID);\n"
+        "    if !vis {\n"
+        "        ram.trace[ram.trace_head as usize % ram.trace.len()] = (msg << 16) | view_id;\n"
+        "        ram.trace_head = ram.trace_head.wrapping_add(1);\n"
+        "        if msg != PRELOAD && ram.loader_state == 1 && u32::from(ram.loader_view) != view_id {\n"
+        "            return 0;\n"
+        "        }\n"
+        "        if msg == FOCUS || msg == DEFOCUS {\n"
+        "            ram.loader_focus = (msg == FOCUS) as u8;\n"
+        "        }\n"
+        "        if msg == FOCUS && ram.reload != 0 && ram.loader_state == 1 {\n"
+        "            if wp2_view_proc(view_id, PRELOAD, core::ptr::null_mut()) < 0 {\n"
+        "                return REFUSE;\n"
+        "            }\n"
+        "        }\n"
+        "    }\n"
+        "    let vram = crate::vis::vis_ram();\n"
+        "    if msg == PRELOAD {\n"
+        "        if !vis {\n"
+        "            ram.reload = 0;\n"
+        "            ram.loader_view = view_id as u16;\n"
+        "        }\n"
+        "        let (cur_state, cur_blk, cur_ent) = if vis {\n"
+        "            (vram.ui_state, vram.ui_block, vram.ui_entry)\n"
+        "        } else {\n"
+        "            (ram.loader_state, ram.loader_block, ram.loader_entry)\n"
+        "        };\n"
+        "        if cur_state == 1 {\n"
+        "            call_pkg(cur_blk, cur_ent, view_id, DELETE, core::ptr::null_mut());\n"
+        "        }\n"
+        "        if vis {\n"
+        "            free_pkg(&mut vram.ui_block, &mut vram.ui_active);\n"
+        "        } else {\n"
+        "            free_pkg(&mut ram.loader_block, &mut ram.loader_active);\n"
+        "        }\n"
+        "        let loaded = if vis {\n"
+        "            wp2_core::load::load_path(crate::vis::UI_PATH, LOADER_SLOT, &mut ram.load_file, &mut ram.load_scratch)\n"
+        "        } else {\n"
+        "            load(LOADER_SLOT, &mut ram.load_file, &mut ram.load_scratch)\n"
+        "        };\n"
+        "        let st = match loaded {\n"
+        "            Ok((block, h)) => {\n"
+        "                if vis {\n"
+        "                    vram.ui_block = block as u32;\n"
+        "                    vram.ui_size = h.image_size;\n"
+        "                    vram.ui_entry = h.entry;\n"
+        "                } else {\n"
+        "                    ram.loader_block = block as u32;\n"
+        "                    ram.loader_size = h.image_size;\n"
+        "                    ram.loader_entry = h.entry;\n"
+        "                }\n"
+        "                1\n"
+        "            }\n"
+        "            Err(e) => if e == E_NOMEM { 3 } else { 2 },\n"
+        "        };\n"
+        "        if vis { vram.ui_state = st; } else { ram.loader_state = st; }\n"
+        "    }\n"
+        "    let (state, active, blk, ent) = if vis {\n"
+        "        (&mut vram.ui_state, &mut vram.ui_active, &mut vram.ui_block, vram.ui_entry)\n"
+        "    } else {\n"
+        "        (&mut ram.loader_state, &mut ram.loader_active, &mut ram.loader_block, ram.loader_entry)\n"
+        "    };\n"
+        "    if *state != 1 {\n"
+        "        if !vis {\n"
+        "            ram.launch = 0;\n"
+        "        }\n"
+        "        return REFUSE;\n"
+        "    }\n"
+        "    *active = 1;\n"
+        "    let rc = call_pkg(*blk, ent, view_id, msg, data);\n"
+        "    if msg == PRELOAD && rc < 0 {\n"
+        "        free_pkg(blk, active);\n"
+        "        *state = 3;\n"
+        "        return REFUSE;\n"
+        "    }\n"
+        "    if msg == DELETE {\n"
+        "        if !vis {\n"
+        "            ram.loader_focus = 0;\n"
+        "        }\n"
+        "        free_pkg(blk, active);\n"
+        "        *state = 0;\n"
+        "    }\n"
+        "    rc\n"
+        "}\n\n"
+        "fn call_pkg(block: u32, entry: u32, view_id: u32, msg: u32, data: *mut c_void) -> i32 {\n"
+        "    let f: Proc = unsafe { core::mem::transmute(((block + entry) | 1) as usize) };\n"
+        "    f(view_id, msg, data)\n"
+        "}\n\n"
+        "fn free_pkg(block: &mut u32, active: &mut u8) {\n"
+        "    unsafe { heap::free(RES, *block as *mut u8) };\n"
+        "    *block = 0;\n"
+        "    *active = 0;\n"
+        "}",
     )
 
-    # 3. applist.rs: add Menu visibility row and filter hidden stock rows
+    # 2b. wp2-core/src/load.rs: share package loader with vis::view_proc
+    sdk_load = work / "fw" / "wp2-core" / "src" / "load.rs"
+    _replace_once(
+        sdk_load,
+        "// Reads the package of `slot` into a fresh RES heap block and relocates it there.\n"
+        "pub fn load(slot: u8, file: &mut File, scratch: &mut [u8]) -> Result<(*mut u8, Header), i32> {\n"
+        "    let path = slot_path(slot, false);\n"
+        "    if fs::open(file, &path, fs::READ) < 0 {\n"
+        "        return Err(E_IO);\n"
+        "    }\n"
+        "    let result = load_open(slot, file, scratch);\n"
+        "    fs::close(file);\n"
+        "    result\n"
+        "}",
+        "// Reads the package of `slot` into a fresh RES heap block and relocates it there.\n"
+        "pub fn load(slot: u8, file: &mut File, scratch: &mut [u8]) -> Result<(*mut u8, Header), i32> {\n"
+        "    let path = slot_path(slot, false);\n"
+        "    load_path(&path, slot, file, scratch)\n"
+        "}\n\n"
+        "pub fn load_path(path: &[u8], expect_slot: u8, file: &mut File, scratch: &mut [u8]) -> Result<(*mut u8, Header), i32> {\n"
+        "    if fs::open(file, path, fs::READ) < 0 {\n"
+        "        return Err(E_IO);\n"
+        "    }\n"
+        "    let result = load_open(expect_slot, file, scratch);\n"
+        "    fs::close(file);\n"
+        "    result\n"
+        "}",
+    )
+
+    # 2c. wp2-core/src/proto.rs: allow VIS_SLOT (0xFD) directly in parse() to save ble.rs code size
+    sdk_proto = work / "fw" / "wp2-core" / "src" / "proto.rs"
+    _replace_once(
+        sdk_proto,
+        "    if raw < SLOTS || raw == LOADER_SLOT { Ok(raw) } else { Err(Status::BadRequest) }\n",
+        "    if raw < SLOTS || raw == LOADER_SLOT || raw == 0xFD { Ok(raw) } else { Err(Status::BadRequest) }\n",
+    )
+    _replace_once(
+        sdk_proto,
+        "        assert_eq!(parse(0x90A0, &[0xFD]), Err(Status::BadRequest));\n",
+        "        assert_eq!(parse(0x90A0, &[0xFC]), Err(Status::BadRequest));\n",
+    )
+
+    # 3. applist.rs: add Menu visibility row, share row/icon helpers, and filter hidden stock rows
     applist = stub_src / "applist.rs"
     _replace_once(applist, _APPLIST_OLD, _APPLIST_NEW)
     _replace_once(applist, _APPLIST_LABEL_OLD, _APPLIST_LABEL_NEW)
     _replace_once(applist, _APPLIST_CHAIN_OLD, _APPLIST_CHAIN_NEW)
     _replace_once(applist, _APPLIST_CLICKED_OLD, _APPLIST_CLICKED_NEW)
+    _replace_once(applist, "fn isqrt(n: i32) -> i32 {", "pub(crate) fn isqrt(n: i32) -> i32 {")
 
     # 4. ble.rs: add VIS_SLOT (0xFD) for /NAND:/wp2vis/V.pkg and OTA_KEY (0x90A9) over Channel K
     ble = stub_src / "ble.rs"
@@ -335,19 +632,6 @@ def apply_overlay(work: Path) -> None:
         "fn busy(ram: &StubRam, slot: u8) -> bool {\n"
         "    if slot == LOADER_SLOT { ram.loader_active != 0 } else { slot == ram.running_slot }\n"
         "}",
-        "fn vis_parse(c2: u16, payload: &[u8]) -> Result<Request<'_>, Status> {\n"
-        "    let word = |off: usize| u32::from_le_bytes(payload[off..off + 4].try_into().unwrap());\n"
-        "    match (c2, payload.len()) {\n"
-        "        (INFO, 1) if payload[0] == crate::vis::VIS_SLOT => Ok(Request::Info(crate::vis::VIS_SLOT)),\n"
-        "        (wp2_core::proto::BEGIN, 9) if payload[0] == crate::vis::VIS_SLOT => Ok(Request::Begin {\n"
-        "            slot: crate::vis::VIS_SLOT,\n"
-        "            size: word(1),\n"
-        "            crc: word(5),\n"
-        "        }),\n"
-        "        (DELETE, 1) if payload[0] == crate::vis::VIS_SLOT => Ok(Request::Delete(crate::vis::VIS_SLOT)),\n"
-        "        _ => parse(c2, payload),\n"
-        "    }\n"
-        "}\n\n"
         "fn busy(ram: &StubRam, slot: u8) -> bool {\n"
         "    if slot == crate::vis::VIS_SLOT {\n"
         "        crate::vis::vis_ram().ui_active != 0\n"
@@ -369,7 +653,7 @@ def apply_overlay(work: Path) -> None:
         "            status(out, Status::BadRequest)\n"
         "        };\n"
         "    }\n"
-        "    match vis_parse(c2, payload) {\n",
+        "    match parse(c2, payload) {\n",
     )
     _replace_once(
         ble,
