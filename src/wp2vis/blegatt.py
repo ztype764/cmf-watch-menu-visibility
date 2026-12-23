@@ -34,7 +34,7 @@ async def gatt_over_ble(address: str | None, name: str = NAME, timeout: float = 
     target = address
     if target is None:
         target = await BleakScanner.find_device_by_filter(
-            lambda d, adv: (d.name or adv.local_name or "").lower() == name.lower(), timeout=timeout)
+            lambda d, adv: (d.name or adv.local_name or "").lower().startswith(name.lower()), timeout=timeout)
         if target is None:
             raise ConnectionError(f"no advertisement named {name!r}")
     async with BleakClient(target, timeout=timeout) as client:

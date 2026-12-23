@@ -86,7 +86,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--tag", help="Download assets from this GitHub release tag (default: latest release if missing locally)")
     p.add_argument("--image", type=Path, help=f"Path to {FW_ASSET} (default: next to script / CWD, or downloaded)")
     p.add_argument("--ui", type=Path, help=f"Path to {UI_ASSET} (default: next to script / CWD, or downloaded)")
-    p.add_argument("--ui-only", action="store_true", help=f"Only install {UI_ASSET} to slot 0xFD (skip firmware OTA)")
+    p.add_argument("--ui-only", action="store_true", help=f"Only install {UI_ASSET} to slot 0xFA (or 0xFD on <stub 15) (skip firmware OTA)")
     p.add_argument("--authkey", help="16-byte hex authkey override")
     p.add_argument("--key", help="16-byte hex session key override")
     p.add_argument("--pace", type=float, default=0.0)

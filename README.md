@@ -59,7 +59,7 @@ You can also download only `flash-release.py` (or pass `--tag <TAG>` to fetch a 
 
 ```bash
 # Downloads fw-vis.bin and vis-ui.wp2app from the latest (or tagged) release and flashes them
-uv run flash-release.py --tag 1.0.0.73-wp2.14-patched
+uv run flash-release.py --tag 1.0.0.73-wp2.19-patched
 
 # Or update only the Menu visibility UI on a watch that already has merged firmware:
 uv run flash-release.py --ui-only
