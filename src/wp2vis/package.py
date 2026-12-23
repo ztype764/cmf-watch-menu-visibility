@@ -9,9 +9,7 @@ HEADER_SIZE = HEADER.size
 MAGIC = b"WP2A"
 ABI = 1
 ABI_MINOR = 0
-KIND_APP = 0
 KIND_UI = 1
-APP_SIZE = 0x20000
 UI_SIZE = 0x10000
 NAME_BYTES = 23
 
@@ -36,13 +34,12 @@ PC_RELATIVE = {0, 3, 10, 11, 30, 42, 51, 53, 54, 102, 103}
 def _check(image: bytes, name: bytes, kind: int, entry: int, relocs: Sequence[int]) -> None:
     if not 1 <= len(name) <= NAME_BYTES:
         raise ValueError(f"name must be 1..{NAME_BYTES} UTF-8 bytes, got {len(name)}")
-    if kind not in (KIND_APP, KIND_UI):
-        raise ValueError(f"unsupported kind {kind}; expected KIND_APP ({KIND_APP}) or KIND_UI ({KIND_UI})")
+    if kind != KIND_UI:
+        raise ValueError(f"unsupported kind {kind}; expected KIND_UI ({KIND_UI})")
     if not 0 <= entry < len(image):
         raise ValueError(f"entry {entry:#x} is outside the {len(image)}-byte image")
-    limit = APP_SIZE if kind == KIND_APP else UI_SIZE
-    if len(image) > limit:
-        raise ValueError(f"image is {len(image)} bytes; the region holds {limit}")
+    if len(image) > UI_SIZE:
+        raise ValueError(f"image is {len(image)} bytes; the region holds {UI_SIZE}")
     previous = -1
     for off in relocs:
         if off <= previous or off + 4 > len(image):
@@ -51,11 +48,11 @@ def _check(image: bytes, name: bytes, kind: int, entry: int, relocs: Sequence[in
 
 
 def pack(image: bytes, *, name: str = "menu-visibility", version: int = 1, entry: int = 0,
-         relocs: Sequence[int] = (), abi_minor: int = ABI_MINOR, kind: int = KIND_UI) -> bytes:
+         relocs: Sequence[int] = (), abi_minor: int = ABI_MINOR) -> bytes:
     encoded = name.encode("utf-8")
-    _check(image, encoded, kind, entry, relocs)
+    _check(image, encoded, KIND_UI, entry, relocs)
     table = struct.pack(f"<{len(relocs)}I", *relocs)
-    fields = [MAGIC, ABI, kind, abi_minor, encoded, version, len(image), entry, len(relocs),
+    fields = [MAGIC, ABI, KIND_UI, abi_minor, encoded, version, len(image), entry, len(relocs),
               zlib.crc32(image + table), 0, b""]
     fields[10] = zlib.crc32(HEADER.pack(*fields)[:HEADER_CRC_SPAN])
     return HEADER.pack(*fields) + image + table

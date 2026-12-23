@@ -1420,43 +1420,23 @@ def _run(cmd: list[str], *, cwd: Path, env: dict[str, str]) -> None:
         raise ValueError(f"command failed ({res.returncode}): {' '.join(cmd)}")
 
 
-def _build_fw_pkg(
-    crate: str,
-    target_dir: Path,
-    *,
-    pkg_name: str,
-    version: int,
-    kind: int,
-    abi_minor: int,
-) -> Path:
+def build_vis_ui(target_dir: Path, *, version: int = 1) -> Path:
     cargo, env = _cargo_cmd_and_env()
     objcopy = _find_objcopy(env)
     fw_dir = paths.ROOT / "fw"
-    _run([*cargo, "build", "--release", "-p", crate], cwd=fw_dir, env=env)
-    elf = fw_dir / "target" / "thumbv7em-none-eabi" / "release" / crate
-    raw_bin = target_dir / f"{crate}.bin"
-    pkg_out = target_dir / f"{crate}.wp2app"
+    _run([*cargo, "build", "--release", "-p", "vis-ui"], cwd=fw_dir, env=env)
+    elf = fw_dir / "target" / "thumbv7em-none-eabi" / "release" / "vis-ui"
+    raw_bin = target_dir / "vis-ui.bin"
+    ui_pkg = target_dir / "vis-ui.wp2app"
     _run([objcopy, "-O", "binary", "--set-section-flags", ".data=alloc,load,contents", str(elf), str(raw_bin)],
          cwd=paths.ROOT, env=env)
     image = raw_bin.read_bytes()
     elf_bytes = elf.read_bytes()
     entry = package.check_elf(image, elf_bytes)
-    data = package.pack(image, name=pkg_name, version=version, entry=entry,
-                        relocs=package.relocations(elf_bytes), abi_minor=abi_minor, kind=kind)
-    pkg_out.write_bytes(data)
-    return pkg_out
-
-
-def build_vis_ui(target_dir: Path, *, version: int = 1) -> Path:
-    return _build_fw_pkg("vis-ui", target_dir, pkg_name="menu-visibility", version=version,
-                         kind=package.KIND_UI, abi_minor=package.ABI_MINOR)
-
-
-def build_log_bridge(target_dir: Path | None = None, *, version: int = 1) -> Path:
-    target = (target_dir or paths.ROOT / "target").resolve()
-    target.mkdir(parents=True, exist_ok=True)
-    return _build_fw_pkg("log-bridge", target, pkg_name="log-bridge", version=version,
-                         kind=package.KIND_APP, abi_minor=1)
+    data = package.pack(image, name="menu-visibility", version=version, entry=entry,
+                        relocs=package.relocations(elf_bytes))
+    ui_pkg.write_bytes(data)
+    return ui_pkg
 
 
 def build_merged(

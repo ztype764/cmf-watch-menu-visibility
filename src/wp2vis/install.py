@@ -95,30 +95,10 @@ async def stub(s) -> Stub:
     return Stub(struct.unpack_from("<I", reply, 1)[0], reply[5])
 
 
-async def detect_app_slot(s, name: str | None = None) -> int:
-    """Return the existing slot holding `name` or the first empty app slot (0..7 or 0..15)."""
-    st = await stub(s)
-    slots = 16 if st.version >= 8 else 8
-    first_empty = None
-    for slot in range(slots):
-        hdr = await info(s, slot)
-        if hdr is None:
-            if first_empty is None:
-                first_empty = slot
-        elif name and hdr.name == name:
-            return slot
-    if first_empty is None:
-        raise ValueError(f"all {slots} app slots are full")
-    return first_empty
-
-
 async def install(s, data: bytes, slot: int | None = None) -> int:
-    pkg = package.parse(data)
+    package.parse(data)
     if slot is None:
-        if pkg.kind == package.KIND_APP:
-            slot = await detect_app_slot(s, pkg.name)
-        else:
-            slot = await detect_slot(s)
+        slot = await detect_slot(s)
     await upload(s, slot, data)
     return slot
 

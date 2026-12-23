@@ -14,8 +14,6 @@ It lets you hide or show any of the 25 stock menu items directly from **"Menu vi
 - **`fw/vis-ui`** (`V.pkg` on NAND, updated over BLE without OTA):
   - Renders the `"Menu visibility"` screen (`0xF1`) with the 25 stock menu names and pill toggle switches that toggle `/NAND:/wp2vis/.stock-hidden` and `VisRam.stock_hidden_mask` in place.
   - Right-swipe pops back to `0x12` natively via the stock view stack.
-- **`fw/log-bridge` + `scripts/log_bridge.py`** (Channel-K diagnostics app):
-  - Standalone `KIND_APP` package (`log-bridge.wp2app`) that installs into an app slot (`0..15` / `0..23`), inspects `api.gps()`, GPS memory (`0x38016C40`), and BLE/phone pairing state on the watch screen, and streams human-readable logs over Channel `K` (`0x90A5` / `0xB0A6`).
 - **`src/wp2vis`**:
   - Python CLI (`wp2vis build`, `wp2vis flash`, `wp2vis upgrade`, `wp2vis install`, `wp2vis status`, `wp2vis remove`, `wp2vis scan`) to build the merged firmware from `cmf-watch-sdk` git, flash OTA via `cmf-watch-utils`, and install/update `vis-ui` over BLE or H4.
 
@@ -33,7 +31,7 @@ uv run wp2vis build --address <WATCH_ADDR>
 
 # 2. Run Python and Rust unit tests
 uv run python -m unittest discover -s tests -v
-(cd fw && cargo +stable-x86_64-pc-windows-gnu test -p vis-core -p vis-ui -p log-bridge --target x86_64-pc-windows-gnu)
+(cd fw && cargo +stable-x86_64-pc-windows-gnu test -p vis-core -p vis-ui --target x86_64-pc-windows-gnu)
 ```
 
 ## Flashing from Releases (Pre-built)
@@ -94,23 +92,6 @@ uv run wp2vis install --address <WATCH_ADDR> target/vis-ui.wp2app
 ```
 
 > **Note:** Watches running firmware `1.0.0.73` often advertise with a device suffix (for example `CMF Watch Pro 2-BF21`); find the MAC address with `uv run wp2vis scan --show-address` and pass `--address <WATCH_ADDR>`.
-
-## Channel-K Log Bridge (GPS & BLE Diagnostics)
-
-To build, install, and stream translated GPS/BLE logs from `fw/log-bridge`:
-
-```bash
-# Probe watch stub/loader/slots/AT GETGPSSNR
-uv run python scripts/log_bridge.py diag --address <WATCH_ADDR>
-
-# Build and install log-bridge.wp2app into an app slot
-uv run python scripts/log_bridge.py install --address <WATCH_ADDR>
-
-# Open log-bridge on the watch and stream human-readable Channel-K logs
-uv run python scripts/log_bridge.py watch --address <WATCH_ADDR> --cmd "!gps on"
-```
-
-Saved `runs/log-bridge-*.jsonl` traces can be re-translated offline with `uv run python scripts/log_bridge.py explain <logfile>`.
 
 ## Verification
 
