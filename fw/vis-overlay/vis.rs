@@ -8,7 +8,7 @@ use wp2_core::layout::slot_path;
 pub const VIS_RAM: u32 = 0x3871_FCC0;
 pub const VIS_MAGIC: u32 = 0x5750_3256; // "WP2V"
 pub const VIEW_ID: u16 = 0xF1;
-pub const VIS_SLOT: u8 = 0xFD;
+pub const VIS_SLOT: u8 = 0xFA;
 pub const OTA_KEY: u16 = 0x90A9;
 
 pub const DIR: &[u8] = b"/NAND:/wp2vis\0";
@@ -30,6 +30,10 @@ pub struct VisRam {
     pub stock_hidden_mask: u32,
     pub alloc_limit: u32,
 }
+
+const _: () = assert!(
+    wp2_core::layout::STUB_RAM as usize + core::mem::size_of::<wp2_core::layout::StubRam>() <= VIS_RAM as usize
+);
 
 pub fn vis_ram() -> &'static mut VisRam {
     unsafe { &mut *(VIS_RAM as *mut VisRam) }

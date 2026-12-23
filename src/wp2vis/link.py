@@ -20,6 +20,11 @@ PLAIN_REPLIES = frozenset({0x0048})
 PHONE = b"\xa5CMF Watch Pro 2"
 ZERO_KEY = bytes(16)
 STUB_INFO = 0x90A0
+STUB_MSG = 0x90A5
+STUB_EVENT = 0xB0A6
+STUB_PING = 0x90A7
+EVENT_ANY = 0xFF
+MSG_MAX = 128
 
 
 class Rebind(Exception):
@@ -91,12 +96,21 @@ class Session:
         self.key = None
         self.authkey = None
         self.frames = asyncio.Queue()
+        self.events = asyncio.Queue()
         self.shell = asyncio.Queue()
         self.parser = Parser()
 
     async def attach(self, gatt):
         self.gatt = gatt
-        await self.gatt.subscribe(CMD_N, lambda data: [self.frames.put_nowait(f) for f in self.parser.feed(data)])
+
+        def on_cmd(data: bytes) -> None:
+            for c1, c2, body in self.parser.feed(data):
+                if c1 == SYSTEM and c2 == STUB_EVENT:
+                    self.events.put_nowait(body)
+                else:
+                    self.frames.put_nowait((c1, c2, body))
+
+        await self.gatt.subscribe(CMD_N, on_cmd)
         await self.gatt.subscribe(SHELL_N, self.shell.put_nowait)
         await self.gatt.subscribe(DATA_N, lambda data: None)
         await asyncio.sleep(0.6)
@@ -219,3 +233,43 @@ class Session:
         if key and await self.resume(key):
             return
         await self._bind_after_attach(attempts=attempts)
+
+    async def ping(self, timeout: float = 6.0) -> tuple[int, int]:
+        reply = await self.request(SYSTEM, STUB_PING, b"\0", STUB_PING | 0xA000, timeout=timeout)
+        if len(reply) != 3 or reply[0] != 0:
+            raise ValueError(f"bad PING reply {reply.hex()}")
+        return reply[1], reply[2]
+
+    async def send_msg(self, data: bytes, slot: int = EVENT_ANY, wait: float = 10.0) -> None:
+        if not 1 <= len(data) <= MSG_MAX:
+            raise ValueError(f"message must be 1..{MSG_MAX} bytes, got {len(data)}")
+        loop = asyncio.get_running_loop()
+        deadline, delay = loop.time() + wait, 0.02
+        while True:
+            reply = await self.request(SYSTEM, STUB_MSG, bytes([slot]) + data, STUB_MSG | 0xA000)
+            st = reply[0] if reply else -1
+            if st == 0:
+                return
+            if st in (8, 9):  # FULL, PAUSED
+                if loop.time() + delay > deadline:
+                    raise TimeoutError(f"app inbox busy (status {st}) after {wait}s")
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 0.5)
+                continue
+            raise ValueError(f"watch refused MSG: status {st}")
+
+    async def recv_event(self, timeout: float | None = None, poll: float = 0.25) -> tuple[int, int, bytes]:
+        async with asyncio.timeout(timeout):
+            while True:
+                try:
+                    async with asyncio.timeout(poll):
+                        body = await self.events.get()
+                except TimeoutError:
+                    await self.ping()
+                    continue
+                try:
+                    plain = decrypt(self.key, body)
+                except ValueError:
+                    continue
+                if len(plain) >= 3:
+                    return plain[0], plain[1], plain[2:]

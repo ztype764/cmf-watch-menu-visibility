@@ -27,11 +27,26 @@ pub extern "C" fn wp2_applist_layout(view: *mut u8) -> i32 {
 }"""
 
 _APPLIST_NEW = """\
+const STOCK_GRID_LAYOUT: u32 = 0x1005F181;
+const GRID_DESC: u32 = 0x101EB184;
+const ACTIVE_APPLIST_DESC: usize = 0x38019660;
+const OBJ_SET_POS: u32 = 0x1012926D;
+const OBJ_SCROLL_TO_Y: u32 = 0x1012B381;
+
 pub extern "C" fn wp2_applist_layout(view: *mut u8) -> i32 {
-    let rc = stock!(STOCK_LAYOUT, fn(*mut u8) -> i32)(view);
+    let grid = unsafe { *(ACTIVE_APPLIST_DESC as *const u32) == GRID_DESC };
+    let stock_fn = if grid { STOCK_GRID_LAYOUT } else { STOCK_LAYOUT };
+    let rc = stock!(stock_fn, fn(*mut u8) -> i32)(view);
     if rc == 0 {
         crate::vis::ensure_stock_mask();
-        unsafe { add_row(*(view.add(0x14) as *const *mut u8)) };
+        let data = unsafe { *(view.add(0x14) as *const *mut u8) };
+        unsafe {
+            if grid {
+                hide_grid(data);
+            } else {
+                add_row(data);
+            }
+        }
     }
     rc
 }"""
@@ -92,7 +107,7 @@ unsafe fn make_row(
     cont: Obj,
     data: *mut u8,
     label: &'static TextRec,
-    on_click: extern "C" fn(*mut u8),
+    view_id: usize,
     draw: fn(&mut [u8]),
 ) -> Option<Obj> {
     let (block, dsc) = image_block(ICON, |px| {
@@ -110,7 +125,7 @@ unsafe fn make_row(
     }
     add_cb(img, freed, DELETE, block);
     set_size(row, 0x18A, ICON as i32);
-    add_cb(row, on_click, SHORT_CLICKED, core::ptr::null_mut());
+    add_cb(row, clicked, SHORT_CLICKED, view_id as *mut u8);
     add_flag(img, EVENT_BUBBLE);
     stock!(VIMG_SET_SRC, fn(Obj, *const ImgDsc) -> ())(img, dsc);
     let lab = stock!(VLABEL_CREATE, fn(Obj) -> Obj)(row);
@@ -123,12 +138,57 @@ unsafe fn make_row(
     Some(row)
 }
 
+unsafe fn hide_grid(data: *mut u8) {
+    let cont = unsafe { *(data.add(0x134) as *const Obj) };
+    let vimgs = unsafe { *(data.add(0x130) as *const *mut Obj) };
+    if cont.is_null() || vimgs.is_null() || unsafe { *data.add(0x138) } != ROWS {
+        return;
+    }
+    let mut any = false;
+    for i in 0..ROWS as u32 {
+        any |= crate::vis::stock_hidden(i);
+    }
+    if !any {
+        return;
+    }
+    let get_child = stock!(OBJ_GET_CHILD, fn(Obj, i32) -> Obj);
+    let add_flag = stock!(OBJ_ADD_FLAG, fn(Obj, u32) -> ());
+    let set_pos = stock!(OBJ_SET_POS, fn(Obj, i32, i32) -> ());
+    let hdr = unsafe { *(data.add(4) as *const u32) };
+    let w = ((hdr >> 10) & 0x7FF) as i32;
+    let h = ((hdr >> 21) & 0x3FF) as i32;
+    let h_step = h + 40;
+    let x_left = unsafe { *(data.add(0x148) as *const i32) };
+    let step_x = w + unsafe { *(data.add(0x14C) as *const i32) };
+    let stagger = unsafe { *(data.add(0x158) as *const i32) };
+    let mut dst = 0usize;
+    let mut tail = ROWS as usize;
+    for i in 0..ROWS as i32 {
+        let c = get_child(cont, i);
+        if crate::vis::stock_hidden(i as u32) {
+            add_flag(c, 1);
+            tail -= 1;
+            unsafe { *vimgs.add(tail) = c };
+        } else {
+            let row = (dst / 3) as i32;
+            let col = dst % 3;
+            let x_col = if col == 1 { 0 } else if col == 0 { 1 } else { 2 };
+            set_pos(c, x_left + x_col * step_x, row * h_step + if col != 0 { stagger } else { 0 });
+            unsafe { *vimgs.add(dst) = c };
+            dst += 1;
+        }
+    }
+    unsafe { *(data.add(0x13C) as *mut u32) = dst as u32 };
+    stock!(OBJ_SCROLL_TO_Y, fn(Obj, i32, u32) -> ())(cont, 0, 0);
+    stock!(EVENT_SEND, fn(Obj, u32, *mut u8) -> u32)(cont, SCROLL, core::ptr::null_mut());
+}
+
 unsafe fn add_row(data: *mut u8) {
     let cont = unsafe { *(data.add(4) as *const Obj) };
     if cont.is_null() || unsafe { *data.add(8) } != ROWS || stock!(OBJ_GET_CHILD_CNT, fn(Obj) -> u32)(cont) != ROWS as u32 {
         return;
     }
-    let Some(row) = (unsafe { make_row(cont, data, &LABEL, clicked, draw_icon) }) else { return };
+    let Some(row) = (unsafe { make_row(cont, data, &LABEL, 0xF0, draw_icon) }) else { return };
     stock!(OBJ_ALIGN, fn(Obj, u32, i32, i32) -> ())(row, ALIGN_TOP_LEFT, 0x10, 0x50);
 
     // The row stays the last child: the stock fisheye walks children 0..24 and must keep seeing the stock rows.
@@ -136,7 +196,7 @@ unsafe fn add_row(data: *mut u8) {
     let align_to = stock!(OBJ_ALIGN_TO, fn(Obj, Obj, u32, i32, i32) -> ());
     let add_flag = stock!(OBJ_ADD_FLAG, fn(Obj, u32) -> ());
     let add_cb = stock!(OBJ_ADD_EVENT_CB, fn(Obj, extern "C" fn(*mut u8), u32, *mut u8) -> *mut u8);
-    let mut prev = if let Some(vis_row) = unsafe { make_row(cont, data, &VIS_LABEL, vis_clicked, crate::vis::draw_icon) } {
+    let mut prev = if let Some(vis_row) = unsafe { make_row(cont, data, &VIS_LABEL, usize::from(crate::vis::VIEW_ID), crate::vis::draw_icon) } {
         align_to(vis_row, row, OUT_BOTTOM_LEFT, 0, 8);
         add_cb(cont, fisheye, SCROLL, vis_row);
         vis_row
@@ -183,12 +243,9 @@ fn draw_icon(out: &mut [u8]) {
 }"""
 
 _APPLIST_CLICKED_NEW = """\
-extern "C" fn clicked(_e: *mut u8) {
-    stock!(OPEN_VIEW, fn(u32, u32) -> i32)(0xF0, 0);
-}
-
-extern "C" fn vis_clicked(_e: *mut u8) {
-    stock!(OPEN_VIEW, fn(u32, u32) -> i32)(u32::from(crate::vis::VIEW_ID), 0);
+extern "C" fn clicked(e: *mut u8) {
+    let id = stock!(EVENT_GET_USER_DATA, fn(*mut u8) -> u32)(e);
+    stock!(OPEN_VIEW, fn(u32, u32) -> i32)(id, 0);
 }
 
 fn apps_glyph(px: i32, py: i32) -> i32 {
@@ -396,11 +453,537 @@ def _replace_once(path: Path, old: str, new: str) -> None:
     path.write_text(text.replace(old, new, 1), encoding="utf-8")
 
 
+def _apply_modern_overlay(work: Path, stub_src: Path) -> None:
+    # 1. lib.rs: export pub mod vis and initialize VisRam at boot
+    _replace_once(stub_src / "lib.rs", "pub mod view;\n", "pub mod view;\npub mod vis;\n")
+    _replace_once(
+        stub_src / "lib.rs",
+        "    ram.version_magic = wp2_core::layout::VERSION_MAGIC;\n",
+        "    ram.version_magic = wp2_core::layout::VERSION_MAGIC;\n    vis::boot_init();\n",
+    )
+
+    # 2. view.rs: handle view 0xF1 (vis-ui at /NAND:/wp2vis/V.pkg) independently of loader state
+    _replace_once(
+        stub_src / "view.rs",
+        "pub extern \"C\" fn wp2_view_proc(view_id: u32, msg: u32, data: *mut c_void) -> i32 {\n",
+        "pub extern \"C\" fn wp2_view_proc(view_id: u32, msg: u32, data: *mut c_void) -> i32 {\n"
+        "    if view_id == u32::from(crate::vis::VIEW_ID) {\n"
+        "        return vis_view_proc(view_id, msg, data);\n"
+        "    }\n",
+    )
+    _replace_once(
+        stub_src / "view.rs",
+        "fn loader(ram: &StubRam) -> Proc {\n",
+        "fn vis_view_proc(view_id: u32, msg: u32, data: *mut c_void) -> i32 {\n"
+        "    let ram = stub_ram();\n"
+        "    let vram = crate::vis::vis_ram();\n"
+        "    if msg == PRELOAD {\n"
+        "        if vram.ui_state == 1 {\n"
+        "            call_pkg(vram.ui_block, vram.ui_entry, view_id, DELETE, core::ptr::null_mut());\n"
+        "        }\n"
+        "        free_pkg(&mut vram.ui_block, &mut vram.ui_active);\n"
+        "        vram.ui_state = match wp2_core::load::load_path(crate::vis::UI_PATH, LOADER_SLOT, &mut ram.load_file, &mut ram.load_scratch) {\n"
+        "            Ok((block, h)) => {\n"
+        "                vram.ui_block = block as u32;\n"
+        "                vram.ui_size = h.image_size;\n"
+        "                vram.ui_entry = h.entry;\n"
+        "                1\n"
+        "            }\n"
+        "            Err(e) => if e == E_NOMEM { 3 } else { 2 },\n"
+        "        };\n"
+        "    }\n"
+        "    if vram.ui_state != 1 {\n"
+        "        return REFUSE;\n"
+        "    }\n"
+        "    vram.ui_active = 1;\n"
+        "    let rc = call_pkg(vram.ui_block, vram.ui_entry, view_id, msg, data);\n"
+        "    if msg == PRELOAD && rc < 0 {\n"
+        "        free_pkg(&mut vram.ui_block, &mut vram.ui_active);\n"
+        "        vram.ui_state = 3;\n"
+        "        return REFUSE;\n"
+        "    }\n"
+        "    if msg == DELETE {\n"
+        "        free_pkg(&mut vram.ui_block, &mut vram.ui_active);\n"
+        "        vram.ui_state = 0;\n"
+        "    }\n"
+        "    rc\n"
+        "}\n\n"
+        "fn call_pkg(block: u32, entry: u32, view_id: u32, msg: u32, data: *mut c_void) -> i32 {\n"
+        "    let f: Proc = unsafe { core::mem::transmute(((block + entry) | 1) as usize) };\n"
+        "    f(view_id, msg, data)\n"
+        "}\n\n"
+        "fn free_pkg(block: &mut u32, active: &mut u8) {\n"
+        "    unsafe { heap::free(RES, *block as *mut u8) };\n"
+        "    *block = 0;\n"
+        "    *active = 0;\n"
+        "}\n\n"
+        "fn loader(ram: &StubRam) -> Proc {\n",
+    )
+
+    # 2b. load.rs & proto.rs
+    sdk_load = work / "fw" / "wp2-core" / "src" / "load.rs"
+    _replace_once(
+        sdk_load,
+        "// Reads the package of `slot` into a fresh RES heap block and relocates it there.\n"
+        "pub fn load(slot: u8, file: &mut File, scratch: &mut [u8]) -> Result<(*mut u8, Header), i32> {\n"
+        "    let path = slot_path(slot, false);\n"
+        "    if fs::open(file, &path, fs::READ) < 0 {\n"
+        "        return Err(E_IO);\n"
+        "    }\n"
+        "    let result = load_open(slot, file, scratch);\n"
+        "    fs::close(file);\n"
+        "    result\n"
+        "}",
+        "// Reads the package of `slot` into a fresh RES heap block and relocates it there.\n"
+        "pub fn load(slot: u8, file: &mut File, scratch: &mut [u8]) -> Result<(*mut u8, Header), i32> {\n"
+        "    let path = slot_path(slot, false);\n"
+        "    load_path(&path, slot, file, scratch)\n"
+        "}\n\n"
+        "pub fn load_path(path: &[u8], expect_slot: u8, file: &mut File, scratch: &mut [u8]) -> Result<(*mut u8, Header), i32> {\n"
+        "    if fs::open(file, path, fs::READ) < 0 {\n"
+        "        return Err(E_IO);\n"
+        "    }\n"
+        "    let result = load_open(expect_slot, file, scratch);\n"
+        "    fs::close(file);\n"
+        "    result\n"
+        "}",
+    )
+    sdk_proto = work / "fw" / "wp2-core" / "src" / "proto.rs"
+    _replace_once(
+        sdk_proto,
+        "    if raw < slots || raw == LOADER_SLOT { Ok(raw) } else { Err(Status::BadRequest) }\n",
+        "    if raw < slots || raw == LOADER_SLOT || raw == 0xFA { Ok(raw) } else { Err(Status::BadRequest) }\n",
+    )
+
+    # 3. applist.rs: List + Grid view menu visibility filtering & Menu visibility item
+    applist = stub_src / "applist.rs"
+    _replace_once(applist, _APPLIST_LABEL_OLD, _APPLIST_LABEL_NEW)
+    _replace_once(
+        applist,
+        "unsafe fn add_row(data: *mut u8) {\n"
+        "    let cont = container(data);\n"
+        "    if cont.is_null() {\n"
+        "        return;\n"
+        "    }\n"
+        "    let Some((block, dsc)) = icon_block() else { return };\n"
+        "    // The row stays the last child: the stock fisheye walks children 0..24 and must keep seeing the stock rows.\n"
+        "    let Some(row) = new_row(cont, data, block, dsc, &LABEL, clicked, core::ptr::null_mut()) else { return };\n"
+        "    chain(cont, row, &[]);\n"
+        "}",
+        "unsafe fn add_row(data: *mut u8) {\n"
+        "    crate::vis::ensure_stock_mask();\n"
+        "    let cont = container(data);\n"
+        "    if cont.is_null() {\n"
+        "        return;\n"
+        "    }\n"
+        "    let Some((block, dsc)) = icon_block() else { return };\n"
+        "    // The row stays the last child: the stock fisheye walks children 0..24 and must keep seeing the stock rows.\n"
+        "    let Some(row) = new_row(cont, data, block, dsc, &LABEL, clicked, core::ptr::null_mut()) else { return };\n"
+        "    let _ = image_block(ICON, |px| {\n"
+        "        crate::vis::draw_icon(px);\n"
+        "        true\n"
+        "    })\n"
+        "    .and_then(|(b, d)| new_row(cont, data, b, d, &VIS_LABEL, vis_clicked, core::ptr::null_mut()));\n"
+        "    let mut hidden = [0u8; ROWS as usize];\n"
+        "    let mut hn = 0;\n"
+        "    let get_child = stock!(OBJ_GET_CHILD, fn(Obj, i32) -> Obj);\n"
+        "    let add_flag = stock!(OBJ_ADD_FLAG, fn(Obj, u32) -> ());\n"
+        "    for i in 0..ROWS {\n"
+        "        if crate::vis::stock_hidden(u32::from(i)) {\n"
+        "            add_flag(get_child(cont, i.into()), HIDDEN);\n"
+        "            hidden[hn] = i;\n"
+        "            hn += 1;\n"
+        "        }\n"
+        "    }\n"
+        "    chain(cont, row, &hidden[..hn]);\n"
+        "}",
+    )
+    _replace_once(
+        applist,
+        "pub extern \"C\" fn wp2_applist_grid(view: *mut u8) -> i32 {\n"
+        "    let rc = grid_stock_layout(view);\n"
+        "    if rc == 0 {\n"
+        "        let data = unsafe { *(view.add(0x14) as *const *mut u8) };\n"
+        "        let cont = grid_container(data);\n"
+        "        if let Some(icon) = icon_block().and_then(|(block, dsc)| grid_icon(cont, block, dsc, clicked, core::ptr::null_mut())) {\n"
+        "            grid(data, cont, &[icon], |_| true);\n"
+        "        }\n"
+        "    }\n"
+        "    rc\n"
+        "}",
+        "pub extern \"C\" fn wp2_applist_grid(view: *mut u8) -> i32 {\n"
+        "    let rc = grid_stock_layout(view);\n"
+        "    if rc == 0 {\n"
+        "        crate::vis::ensure_stock_mask();\n"
+        "        let data = unsafe { *(view.add(0x14) as *const *mut u8) };\n"
+        "        let cont = grid_container(data);\n"
+        "        if !cont.is_null() {\n"
+        "            let mut ours: [Obj; 2] = [core::ptr::null_mut(); 2];\n"
+        "            let mut n = 0;\n"
+        "            if let Some(icon) = icon_block().and_then(|(block, dsc)| grid_icon(cont, block, dsc, clicked, core::ptr::null_mut())) {\n"
+        "                ours[n] = icon;\n"
+        "                n += 1;\n"
+        "            }\n"
+        "            if let Some(vis_icon) = image_block(ICON, |px| {\n"
+        "                crate::vis::draw_icon(px);\n"
+        "                true\n"
+        "            })\n"
+        "            .and_then(|(block, dsc)| grid_icon(cont, block, dsc, vis_clicked, core::ptr::null_mut()))\n"
+        "            {\n"
+        "                ours[n] = vis_icon;\n"
+        "                n += 1;\n"
+        "            }\n"
+        "            grid(data, cont, &ours[..n], |i| !crate::vis::stock_hidden(u32::from(i)));\n"
+        "        }\n"
+        "    }\n"
+        "    rc\n"
+        "}",
+    )
+    _replace_once(
+        applist,
+        _APPLIST_CLICKED_OLD.replace("0xF0", "LOADER_VIEW"),
+        "extern \"C\" fn clicked(_e: *mut u8) {\n"
+        "    stock!(OPEN_VIEW, fn(u32, u32) -> i32)(LOADER_VIEW, 0);\n"
+        "}\n\n"
+        "extern \"C\" fn vis_clicked(_e: *mut u8) {\n"
+        "    stock!(OPEN_VIEW, fn(u32, u32) -> i32)(u32::from(crate::vis::VIEW_ID), 0);\n"
+        "}\n"
+        + _APPLIST_CLICKED_NEW.split("fn apps_glyph", 1)[1].replace(
+            "(px: i32, py: i32) -> i32 {", "fn apps_glyph(px: i32, py: i32) -> i32 {"
+        ),
+    )
+    _replace_once(applist, "fn isqrt(n: i32) -> i32 {", "pub(crate) fn isqrt(n: i32) -> i32 {")
+
+    # 4. ble.rs: VIS_SLOT (0xFA) for /NAND:/wp2vis/V.pkg and OTA_KEY (0x90A9) over Channel K
+    ble = stub_src / "ble.rs"
+    ble_text = ble.read_text(encoding="utf-8")
+    has_emoji_slot = "EMOJI_SLOT" in ble_text
+    _replace_once(
+        ble,
+        "    if rc != 0 || c1 != 0xFFFF || !(INFO..=PUSH).contains(&c2) {\n",
+        "    if rc != 0 || c1 != 0xFFFF || !(INFO..=crate::vis::OTA_KEY).contains(&c2) {\n",
+    )
+    _replace_once(
+        ble,
+        "fn busy(ram: &StubRam, slot: u8) -> bool {\n"
+        "    if slot == LOADER_SLOT { ram.loader_active != 0 } else { slot == ram.running_slot }\n"
+        "}",
+        "fn busy(ram: &StubRam, slot: u8) -> bool {\n"
+        "    if slot == crate::vis::VIS_SLOT {\n"
+        "        crate::vis::vis_ram().ui_active != 0\n"
+        "    } else if slot == LOADER_SLOT {\n"
+        "        ram.loader_active != 0\n"
+        "    } else {\n"
+        "        slot == ram.running_slot\n"
+        "    }\n"
+        "}",
+    )
+    _replace_once(
+        ble,
+        "    match parse(c2, payload, crate::SLOTS) {\n",
+        "    if c2 == crate::vis::OTA_KEY {\n"
+        "        return if ram.chan_mode == 1 && payload.len() == 16 {\n"
+        "            crate::vis::set_ota_session_key(payload);\n"
+        "            status(out, Status::Ok)\n"
+        "        } else {\n"
+        "            status(out, Status::BadRequest)\n"
+        "        };\n"
+        "    }\n"
+        "    match parse(c2, payload, crate::SLOTS) {\n",
+    )
+    if has_emoji_slot:
+        _replace_once(
+            ble,
+            "        Ok(Request::Delete(slot)) => {\n"
+            "            // stub 7: a page's app behind the face goes with its page (forget), as \"Remove page\" + Delete on the watch\n"
+            "            let s = if busy(ram, slot) && (slot == LOADER_SLOT || !behind_face(ram)) {\n"
+            "                Status::Busy\n"
+            "            } else if slot == EMOJI_SLOT {\n"
+            "                emoji_pending(None) // the stock file again from the next boot\n"
+            "            } else if fs::unlink(&slot_path(slot, false)) < 0 {\n"
+            "                Status::Io\n"
+            "            } else {\n"
+            "                cards::edit(&WP2, |f, c| cards::forget(f, c, slot));\n"
+            "                drop_data(slot);\n"
+            "                Status::Ok\n"
+            "            };\n"
+            "            status(out, s)\n"
+            "        }",
+            "        Ok(Request::Delete(slot)) => {\n"
+            "            let vis = slot == crate::vis::VIS_SLOT;\n"
+            "            let s = if busy(ram, slot) && (vis || slot == LOADER_SLOT || !behind_face(ram)) {\n"
+            "                Status::Busy\n"
+            "            } else if slot == EMOJI_SLOT {\n"
+            "                emoji_pending(None)\n"
+            "            } else if fs::unlink(&crate::vis::path_for(slot, false)) < 0 {\n"
+            "                Status::Io\n"
+            "            } else {\n"
+            "                if !vis {\n"
+            "                    cards::edit(&WP2, |f, c| cards::forget(f, c, slot));\n"
+            "                    drop_data(slot);\n"
+            "                }\n"
+            "                Status::Ok\n"
+            "            };\n"
+            "            status(out, s)\n"
+            "        }",
+        )
+    else:
+        _replace_once(
+            ble,
+            "        Ok(Request::Delete(slot)) => {\n"
+            "            // stub 7: a page's app behind the face goes with its page (forget), as \"Remove page\" + Delete on the watch\n"
+            "            let s = if busy(ram, slot) && (slot == LOADER_SLOT || !behind_face(ram)) {\n"
+            "                Status::Busy\n"
+            "            } else if fs::unlink(&slot_path(slot, false)) < 0 {\n"
+            "                Status::Io\n"
+            "            } else {\n"
+            "                cards::edit(&WP2, |f, c| cards::forget(f, c, slot));\n"
+            "                drop_data(slot);\n"
+            "                Status::Ok\n"
+            "            };\n"
+            "            status(out, s)\n"
+            "        }",
+            "        Ok(Request::Delete(slot)) => {\n"
+            "            let vis = slot == crate::vis::VIS_SLOT;\n"
+            "            let s = if busy(ram, slot) && (vis || slot == LOADER_SLOT || !behind_face(ram)) {\n"
+            "                Status::Busy\n"
+            "            } else if fs::unlink(&crate::vis::path_for(slot, false)) < 0 {\n"
+            "                Status::Io\n"
+            "            } else {\n"
+            "                if !vis {\n"
+            "                    cards::edit(&WP2, |f, c| cards::forget(f, c, slot));\n"
+            "                    drop_data(slot);\n"
+            "                }\n"
+            "                Status::Ok\n"
+            "            };\n"
+            "            status(out, s)\n"
+            "        }",
+        )
+    _replace_once(
+        ble,
+        "fn info(slot: u8, out: &mut [u8; MAX_REPLY]) -> usize {\n"
+        "    let mut file: File = [0; 0x2C];\n"
+        "    out[0] = Status::Ok as u8;\n"
+        "    if fs::open(&mut file, &slot_path(slot, false), fs::READ) < 0 {\n",
+        "fn info(slot: u8, out: &mut [u8; MAX_REPLY]) -> usize {\n"
+        "    let mut file: File = [0; 0x2C];\n"
+        "    out[0] = Status::Ok as u8;\n"
+        "    if fs::open(&mut file, &crate::vis::path_for(slot, false), fs::READ) < 0 {\n",
+    )
+    _replace_once(
+        ble,
+        "        fs::unlink(&slot_path(ram.xfer_slot, true));\n",
+        "        fs::unlink(&crate::vis::path_for(ram.xfer_slot, true));\n",
+    )
+    if has_emoji_slot:
+        _replace_once(
+            ble,
+            "    if busy(ram, slot) && !behind_face(ram) {\n"
+            "        return Status::Busy;\n"
+            "    }\n"
+            "    let limit = match slot { LOADER_SLOT => LOADER_SIZE, SHELL_SLOT => SHELL_SIZE, _ => APP_SIZE };\n"
+            "    let bad = if slot == EMOJI_SLOT {\n"
+            "        !(emoji::HEAD + emoji::ENTRY + emoji::GLYPH..=emoji::MAX_SIZE).contains(&size)\n"
+            "    } else {\n"
+            "        (size as usize) < HEADER_SIZE || size > HEADER_SIZE as u32 + 2 * limit\n"
+            "    };\n"
+            "    if bad {\n"
+            "        return Status::BadRequest;\n"
+            "    }\n"
+            "    abort(ram);\n"
+            "    let rc = fs::mkdir(DIR);\n"
+            "    if rc < 0 && rc != EEXIST {\n"
+            "        return Status::Io;\n"
+            "    }\n"
+            "    let tmp = slot_path(slot, true);\n",
+            "    let vis = slot == crate::vis::VIS_SLOT;\n"
+            "    if busy(ram, slot) && (vis || !behind_face(ram)) {\n"
+            "        return Status::Busy;\n"
+            "    }\n"
+            "    let limit = if vis { LOADER_SIZE } else { match slot { LOADER_SLOT => LOADER_SIZE, SHELL_SLOT => SHELL_SIZE, _ => APP_SIZE } };\n"
+            "    let bad = if slot == EMOJI_SLOT {\n"
+            "        !(emoji::HEAD + emoji::ENTRY + emoji::GLYPH..=emoji::MAX_SIZE).contains(&size)\n"
+            "    } else {\n"
+            "        (size as usize) < HEADER_SIZE || size > HEADER_SIZE as u32 + 2 * limit\n"
+            "    };\n"
+            "    if bad {\n"
+            "        return Status::BadRequest;\n"
+            "    }\n"
+            "    abort(ram);\n"
+            "    let rc = fs::mkdir(if vis { crate::vis::DIR } else { DIR });\n"
+            "    if rc < 0 && rc != EEXIST {\n"
+            "        return Status::Io;\n"
+            "    }\n"
+            "    let tmp = crate::vis::path_for(slot, true);\n",
+        )
+        _replace_once(
+            ble,
+            "    let tmp = slot_path(slot, true);\n"
+            "    let s = if slot == EMOJI_SLOT { verify_emoji(ram, &tmp) } else { verify(ram, &tmp) };\n"
+            "    let s = match s {\n"
+            "        Status::Ok if slot == EMOJI_SLOT => emoji_pending(Some(&tmp)),\n"
+            "        Status::Ok => {\n"
+            "            if name(&slot_path(slot, false)) != name(&tmp) {\n"
+            "                drop_data(slot);\n"
+            "            }\n"
+            "            fs::unlink(&slot_path(slot, false));\n"
+            "            if fs::rename(&tmp, &slot_path(slot, false)) < 0 { Status::Io } else { Status::Ok }\n"
+            "        }\n"
+            "        s => s,\n"
+            "    };\n"
+            "    if s != Status::Ok {\n"
+            "        fs::unlink(&tmp);\n"
+            "    } else if cfg!(feature = \"figos\") && slot == WASM_SLOT {\n"
+            "        // a figOS app: figOS installs it now (its console's `pkg`, figOS boards/wp2/board.c), or at its next start\n"
+            "        ram.inbox.push(ram.running_slot, b\"pkg\");\n"
+            "    } else if busy(ram, slot) {\n"
+            "        ram.reload = 1;\n"
+            "    }\n",
+            "    let vis = slot == crate::vis::VIS_SLOT;\n"
+            "    let tmp = crate::vis::path_for(slot, true);\n"
+            "    let dst = crate::vis::path_for(slot, false);\n"
+            "    let s = if slot == EMOJI_SLOT { verify_emoji(ram, &tmp) } else { verify(ram, &tmp) };\n"
+            "    let s = match s {\n"
+            "        Status::Ok if slot == EMOJI_SLOT => emoji_pending(Some(&tmp)),\n"
+            "        Status::Ok => {\n"
+            "            if !vis && name(&dst) != name(&tmp) {\n"
+            "                drop_data(slot);\n"
+            "            }\n"
+            "            fs::unlink(&dst);\n"
+            "            if fs::rename(&tmp, &dst) < 0 { Status::Io } else { Status::Ok }\n"
+            "        }\n"
+            "        s => s,\n"
+            "    };\n"
+            "    if s != Status::Ok {\n"
+            "        fs::unlink(&tmp);\n"
+            "    } else if cfg!(feature = \"figos\") && slot == WASM_SLOT {\n"
+            "        // a figOS app: figOS installs it now (its console's `pkg`, figOS boards/wp2/board.c), or at its next start\n"
+            "        ram.inbox.push(ram.running_slot, b\"pkg\");\n"
+            "    } else if !vis && busy(ram, slot) {\n"
+            "        ram.reload = 1;\n"
+            "    }\n",
+        )
+    else:
+        _replace_once(
+            ble,
+            "    if busy(ram, slot) && !behind_face(ram) {\n"
+            "        return Status::Busy;\n"
+            "    }\n"
+            "    let limit = match slot { LOADER_SLOT => LOADER_SIZE, SHELL_SLOT => SHELL_SIZE, _ => APP_SIZE };\n"
+            "    if (size as usize) < HEADER_SIZE || size > HEADER_SIZE as u32 + 2 * limit {\n"
+            "        return Status::BadRequest;\n"
+            "    }\n"
+            "    abort(ram);\n"
+            "    let rc = fs::mkdir(DIR);\n"
+            "    if rc < 0 && rc != EEXIST {\n"
+            "        return Status::Io;\n"
+            "    }\n"
+            "    let tmp = slot_path(slot, true);\n",
+            "    let vis = slot == crate::vis::VIS_SLOT;\n"
+            "    if busy(ram, slot) && (vis || !behind_face(ram)) {\n"
+            "        return Status::Busy;\n"
+            "    }\n"
+            "    let limit = if vis { LOADER_SIZE } else { match slot { LOADER_SLOT => LOADER_SIZE, SHELL_SLOT => SHELL_SIZE, _ => APP_SIZE } };\n"
+            "    if (size as usize) < HEADER_SIZE || size > HEADER_SIZE as u32 + 2 * limit {\n"
+            "        return Status::BadRequest;\n"
+            "    }\n"
+            "    abort(ram);\n"
+            "    let rc = fs::mkdir(if vis { crate::vis::DIR } else { DIR });\n"
+            "    if rc < 0 && rc != EEXIST {\n"
+            "        return Status::Io;\n"
+            "    }\n"
+            "    let tmp = crate::vis::path_for(slot, true);\n",
+        )
+        _replace_once(
+            ble,
+            "    let tmp = slot_path(slot, true);\n"
+            "    let s = match verify(ram, &tmp) {\n"
+            "        Status::Ok => {\n"
+            "            if name(&slot_path(slot, false)) != name(&tmp) {\n"
+            "                drop_data(slot);\n"
+            "            }\n"
+            "            fs::unlink(&slot_path(slot, false));\n"
+            "            if fs::rename(&tmp, &slot_path(slot, false)) < 0 { Status::Io } else { Status::Ok }\n"
+            "        }\n"
+            "        s => s,\n"
+            "    };\n"
+            "    if s != Status::Ok {\n"
+            "        fs::unlink(&tmp);\n"
+            "    } else if cfg!(feature = \"figos\") && slot == WASM_SLOT {\n"
+            "        // a figOS app: figOS installs it now (its console's `pkg`, figOS boards/wp2/board.c), or at its next start\n"
+            "        ram.inbox.push(ram.running_slot, b\"pkg\");\n"
+            "    } else if busy(ram, slot) {\n"
+            "        ram.reload = 1;\n"
+            "    }\n",
+            "    let vis = slot == crate::vis::VIS_SLOT;\n"
+            "    let tmp = crate::vis::path_for(slot, true);\n"
+            "    let dst = crate::vis::path_for(slot, false);\n"
+            "    let s = match verify(ram, &tmp) {\n"
+            "        Status::Ok => {\n"
+            "            if !vis && name(&dst) != name(&tmp) {\n"
+            "                drop_data(slot);\n"
+            "            }\n"
+            "            fs::unlink(&dst);\n"
+            "            if fs::rename(&tmp, &dst) < 0 { Status::Io } else { Status::Ok }\n"
+            "        }\n"
+            "        s => s,\n"
+            "    };\n"
+            "    if s != Status::Ok {\n"
+            "        fs::unlink(&tmp);\n"
+            "    } else if cfg!(feature = \"figos\") && slot == WASM_SLOT {\n"
+            "        // a figOS app: figOS installs it now (its console's `pkg`, figOS boards/wp2/board.c), or at its next start\n"
+            "        ram.inbox.push(ram.running_slot, b\"pkg\");\n"
+            "    } else if !vis && busy(ram, slot) {\n"
+            "        ram.reload = 1;\n"
+            "    }\n",
+        )
+    _replace_once(
+        ble,
+        "    let h = parse_header(&raw).ok().filter(|h| check_slot(h, ram.xfer_slot).is_ok());\n",
+        "    let check_as = if ram.xfer_slot == crate::vis::VIS_SLOT { LOADER_SLOT } else { ram.xfer_slot };\n"
+        "    let h = parse_header(&raw).ok().filter(|h| check_slot(h, check_as).is_ok());\n",
+    )
+
+    # 5. firmware.py: register view 0xF1 (VISIBILITY_VIEW_ID) in the relocated VIEW_TABLE
+    sdk_fw = work / "src" / "wp2apps" / "firmware.py"
+    _replace_once(
+        sdk_fw,
+        "VIEW_ID = 0xF0\n",
+        "VIEW_ID = 0xF0\nVISIBILITY_VIEW_ID = 0xF1\n",
+    )
+    _replace_once(
+        sdk_fw,
+        "    for view_id in (VIEW_ID, *PAGE_VIEWS):\n",
+        "    for view_id in (VIEW_ID, VISIBILITY_VIEW_ID, *PAGE_VIEWS):\n",
+    )
+
+
 def apply_overlay(work: Path) -> None:
     """Apply Menu Visibility onto an isolated cmf-watch-sdk worktree."""
     stub_src = work / "fw" / "wp2-stub" / "src"
     shutil.copyfile(OVERLAY_VIS_RS, stub_src / "vis.rs")
 
+    # Modern SDK (stub >= 14): wp2-stub is a library + firmwares/fmc/wp2-stub binary, and paths.py still runs fwkit.
+    if (stub_src / "lib.rs").is_file():
+        _apply_modern_overlay(work, stub_src)
+        sdk_paths = work / "src" / "wp2apps" / "paths.py"
+        _replace_once(
+            sdk_paths,
+            "def fwkit(*args) -> str:\n"
+            "    try:\n"
+            '        return subprocess.run(["uv", "run", "--locked", "fwkit", *map(str, args)], cwd=ROOT, check=True,\n'
+            "                              capture_output=True, text=True).stdout\n",
+            "def fwkit(*args) -> str:\n"
+            "    import shutil, sys\n"
+            '    exe = Path(sys.executable).with_name("fwkit.exe" if sys.platform == "win32" else "fwkit")\n'
+            '    cmd = [str(exe)] if exe.is_file() else ([shutil.which("fwkit")] if shutil.which("fwkit") else ["uv", "run", "--locked", "fwkit"])\n'
+            "    try:\n"
+            "        return subprocess.run([*cmd, *map(str, args)], cwd=ROOT, check=True,\n"
+            "                              capture_output=True, text=True).stdout\n",
+        )
+        return
+
+    # Legacy SDK (stub <= 13): single-binary fw/wp2-stub/src/main.rs layout.
     # 1. main.rs: declare mod vis and initialize VisRam at boot
     _replace_once(stub_src / "main.rs", "mod view;\n", "mod view;\nmod vis;\n")
     _replace_once(
@@ -599,17 +1182,12 @@ def apply_overlay(work: Path) -> None:
         "}",
     )
 
-    # 2c. wp2-core/src/proto.rs: allow VIS_SLOT (0xFD) directly in parse() to save ble.rs code size
+    # 2c. wp2-core/src/proto.rs: allow VIS_SLOT (0xFA) directly in parse() to save ble.rs code size
     sdk_proto = work / "fw" / "wp2-core" / "src" / "proto.rs"
     _replace_once(
         sdk_proto,
         "    if raw < SLOTS || raw == LOADER_SLOT { Ok(raw) } else { Err(Status::BadRequest) }\n",
-        "    if raw < SLOTS || raw == LOADER_SLOT || raw == 0xFD { Ok(raw) } else { Err(Status::BadRequest) }\n",
-    )
-    _replace_once(
-        sdk_proto,
-        "        assert_eq!(parse(0x90A0, &[0xFD]), Err(Status::BadRequest));\n",
-        "        assert_eq!(parse(0x90A0, &[0xFC]), Err(Status::BadRequest));\n",
+        "    if raw < SLOTS || raw == LOADER_SLOT || raw == 0xFA { Ok(raw) } else { Err(Status::BadRequest) }\n",
     )
 
     # 3. applist.rs: add Menu visibility row, share row/icon helpers, and filter hidden stock rows
@@ -777,16 +1355,25 @@ def apply_overlay(work: Path) -> None:
     )
 
     # 5. firmware.py: register view 0xF1 (VISIBILITY_VIEW_ID) in the relocated VIEW_TABLE
+    #    and hook Waterfall ("Grid" menu style) alongside List view.
     sdk_fw = work / "src" / "wp2apps" / "firmware.py"
     _replace_once(
         sdk_fw,
         "VIEW_ID = 0xF0\n",
-        "VIEW_ID = 0xF0\nVISIBILITY_VIEW_ID = 0xF1\n",
+        "VIEW_ID = 0xF0\nVISIBILITY_VIEW_ID = 0xF1\n"
+        "APPLIST_GRID_LAYOUT = 0x101EB190\nSTOCK_GRID_LAYOUT = 0x1005F181\n",
     )
     _replace_once(
         sdk_fw,
         "    for view_id in (VIEW_ID, *PAGE_VIEWS):\n",
         "    for view_id in (VIEW_ID, VISIBILITY_VIEW_ID, *PAGE_VIEWS):\n",
+    )
+    _replace_once(
+        sdk_fw,
+        '    if applist:\n        put(out, APPLIST_LAYOUT, struct.pack("<I", STOCK_APPLIST_LAYOUT), struct.pack("<I", applist))\n',
+        '    if applist:\n'
+        '        put(out, APPLIST_LAYOUT, struct.pack("<I", STOCK_APPLIST_LAYOUT), struct.pack("<I", applist))\n'
+        '        put(out, APPLIST_GRID_LAYOUT, struct.pack("<I", STOCK_GRID_LAYOUT), struct.pack("<I", applist))\n',
     )
 
     # 6. paths.py: reuse the active venv's fwkit directly instead of creating a nested uv env in the worktree
@@ -833,21 +1420,43 @@ def _run(cmd: list[str], *, cwd: Path, env: dict[str, str]) -> None:
         raise ValueError(f"command failed ({res.returncode}): {' '.join(cmd)}")
 
 
-def build_vis_ui(target_dir: Path, *, version: int = 1) -> Path:
+def _build_fw_pkg(
+    crate: str,
+    target_dir: Path,
+    *,
+    pkg_name: str,
+    version: int,
+    kind: int,
+    abi_minor: int,
+) -> Path:
     cargo, env = _cargo_cmd_and_env()
     objcopy = _find_objcopy(env)
     fw_dir = paths.ROOT / "fw"
-    _run([*cargo, "build", "--release", "-p", "vis-ui"], cwd=fw_dir, env=env)
-    elf = fw_dir / "target" / "thumbv7em-none-eabi" / "release" / "vis-ui"
-    raw_bin = target_dir / "vis-ui.bin"
-    pkg_out = target_dir / "vis-ui.wp2app"
+    _run([*cargo, "build", "--release", "-p", crate], cwd=fw_dir, env=env)
+    elf = fw_dir / "target" / "thumbv7em-none-eabi" / "release" / crate
+    raw_bin = target_dir / f"{crate}.bin"
+    pkg_out = target_dir / f"{crate}.wp2app"
     _run([objcopy, "-O", "binary", "--set-section-flags", ".data=alloc,load,contents", str(elf), str(raw_bin)],
          cwd=paths.ROOT, env=env)
-    entry = package.check_elf(raw_bin.read_bytes(), elf.read_bytes())
-    data = package.pack(raw_bin.read_bytes(), name="menu-visibility", version=version, entry=entry,
-                        relocs=package.relocations(elf.read_bytes()))
+    image = raw_bin.read_bytes()
+    elf_bytes = elf.read_bytes()
+    entry = package.check_elf(image, elf_bytes)
+    data = package.pack(image, name=pkg_name, version=version, entry=entry,
+                        relocs=package.relocations(elf_bytes), abi_minor=abi_minor, kind=kind)
     pkg_out.write_bytes(data)
     return pkg_out
+
+
+def build_vis_ui(target_dir: Path, *, version: int = 1) -> Path:
+    return _build_fw_pkg("vis-ui", target_dir, pkg_name="menu-visibility", version=version,
+                         kind=package.KIND_UI, abi_minor=package.ABI_MINOR)
+
+
+def build_log_bridge(target_dir: Path | None = None, *, version: int = 1) -> Path:
+    target = (target_dir or paths.ROOT / "target").resolve()
+    target.mkdir(parents=True, exist_ok=True)
+    return _build_fw_pkg("log-bridge", target, pkg_name="log-bridge", version=version,
+                         kind=package.KIND_APP, abi_minor=1)
 
 
 def build_merged(
@@ -889,7 +1498,9 @@ def build_merged(
             if shared_target.is_dir():
                 env["CARGO_TARGET_DIR"] = str(shared_target)
             sdk_fw = work / "fw"
-            _run([*cargo, "build", "--release", "-p", "wp2-stub", "-p", "wp2-loader"], cwd=sdk_fw, env=env)
+            fmc_stub_toml = work / "firmwares" / "fmc" / "wp2-stub" / "Cargo.toml"
+            stub_pkg = "fmc-wp2-stub" if fmc_stub_toml.is_file() else "wp2-stub"
+            _run([*cargo, "build", "--release", "-p", stub_pkg, "-p", "wp2-loader"], cwd=sdk_fw, env=env)
             release_out = (shared_target if shared_target.is_dir() else sdk_fw / "target") / "thumbv7em-none-eabi" / "release"
 
             stub_bin = target_dir / "wp2-stub-vis.bin"
@@ -898,7 +1509,7 @@ def build_merged(
             app_bin = target_dir / "app-vis.bin"
             ota_bin = target_dir / "fw-vis.bin"
 
-            _run([objcopy, "-O", "binary", str(release_out / "wp2-stub"), str(stub_bin)], cwd=work, env=env)
+            _run([objcopy, "-O", "binary", str(release_out / stub_pkg), str(stub_bin)], cwd=work, env=env)
             _run([objcopy, "-O", "binary", "--set-section-flags", ".data=alloc,load,contents",
                   str(release_out / "wp2-loader"), str(loader_bin)], cwd=work, env=env)
 

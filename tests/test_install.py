@@ -6,9 +6,17 @@ from wp2vis import install, link, package
 
 
 class FakeSession:
-    def __init__(self, *, stub_ver=(1, 0), supports_vis_slot=False, supports_ota_key=True):
+    def __init__(
+        self,
+        *,
+        stub_ver=(1, 0),
+        supports_vis_slot=False,
+        supports_legacy_vis_slot=False,
+        supports_ota_key=True,
+    ):
         self.stub_ver = stub_ver
         self.supports_vis_slot = supports_vis_slot
+        self.supports_legacy_vis_slot = supports_legacy_vis_slot
         self.supports_ota_key = supports_ota_key
         self.ota_key = None
         self.stored = {}
@@ -26,6 +34,8 @@ class FakeSession:
         if c2 == install.INFO:
             slot = payload[0]
             if slot == install.VIS_SLOT and not self.supports_vis_slot:
+                return bytes([install.Status.BAD_REQUEST])
+            if slot == install.LEGACY_VIS_SLOT and not self.supports_legacy_vis_slot:
                 return bytes([install.Status.BAD_REQUEST])
             if slot not in self.stored:
                 return bytes([install.Status.OK])
@@ -77,6 +87,14 @@ class InstallTest(unittest.IsolatedAsyncioTestCase):
         await install.remove(s)
         self.assertIsNone(await install.info(s))
         self.assertIn(install.UI_SLOT, s.stored)
+
+    async def test_detect_slot_supports_legacy_vis_slot_under_stub15_only(self):
+        legacy = FakeSession(stub_ver=(13, 0), supports_vis_slot=False, supports_legacy_vis_slot=True)
+        self.assertEqual(await install.detect_slot(legacy), install.LEGACY_VIS_SLOT)
+
+        plain_v32 = FakeSession(stub_ver=(32, 3), supports_vis_slot=False, supports_legacy_vis_slot=True)
+        with self.assertRaisesRegex(ValueError, "wp2vis upgrade"):
+            await install.detect_slot(plain_v32)
 
     async def test_refuses_plain_wp2_stub_without_clobbering_loader(self):
         s = FakeSession(stub_ver=(10, 3), supports_vis_slot=False)

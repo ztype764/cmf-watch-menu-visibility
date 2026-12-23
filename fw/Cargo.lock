@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "log-bridge"
+version = "0.1.0"
+
+[[package]]
 name = "vis-core"
 version = "0.1.0"
 

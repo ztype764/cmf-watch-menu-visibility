@@ -1,0 +1,10 @@
+[package]
+name = "log-bridge"
+description = "Watch-side GPS and BLE/Channel-K diagnostic log bridge app"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "log-bridge"
+bench = false

@@ -61,18 +61,32 @@ class SdkOverlayTest(unittest.TestCase):
 
     @skipUnless(SDK_DIR is not None, "needs local cmf-watch-sdk checkout")
     def test_apply_overlay_clean_on_worktree(self):
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-            work = Path(tmp) / "sdk"
-            subprocess.run(["git", "worktree", "add", "--detach", str(work), "HEAD"],
-                           cwd=SDK_DIR, check=True, capture_output=True)
-            try:
-                sdk.apply_overlay(work)
-                self.assertTrue((work / "fw/wp2-stub/src/vis.rs").is_file())
-                self.assertIn("VISIBILITY_VIEW_ID = 0xF1", (work / "src/wp2apps/firmware.py").read_text())
-            finally:
-                subprocess.run(["git", "worktree", "remove", "--force", str(work)],
-                               cwd=SDK_DIR, capture_output=True)
-                subprocess.run(["git", "worktree", "prune"], cwd=SDK_DIR, capture_output=True)
+        refs = ["HEAD"]
+        if sdk._ref_exists(SDK_DIR, "stub-v10"):
+            refs.append("stub-v10")
+        if sdk._ref_exists(SDK_DIR, "stub-v32"):
+            refs.append("stub-v32")
+        for ref in refs:
+            with self.subTest(ref=ref), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+                work = Path(tmp) / "sdk"
+                subprocess.run(["git", "worktree", "add", "--detach", str(work), ref],
+                               cwd=SDK_DIR, check=True, capture_output=True)
+                try:
+                    sdk.apply_overlay(work)
+                    self.assertTrue((work / "fw/wp2-stub/src/vis.rs").is_file())
+                    fw_text = (work / "src/wp2apps/firmware.py").read_text()
+                    app_text = (work / "fw/wp2-stub/src/applist.rs").read_text()
+                    self.assertIn("VISIBILITY_VIEW_ID = 0xF1", fw_text)
+                    self.assertIn("APPLIST_GRID_LAYOUT = 0x101EB190", fw_text)
+                    self.assertIn("stock_hidden", app_text)
+                    if (work / "fw/wp2-stub/src/lib.rs").is_file():
+                        self.assertIn("wp2_applist_grid", app_text)
+                    else:
+                        self.assertIn("hide_grid", app_text)
+                finally:
+                    subprocess.run(["git", "worktree", "remove", "--force", str(work)],
+                                   cwd=SDK_DIR, capture_output=True)
+                    subprocess.run(["git", "worktree", "prune"], cwd=SDK_DIR, capture_output=True)
 
     def test_find_cached_build_validates_version_and_checksums(self):
         with tempfile.TemporaryDirectory() as tmp:

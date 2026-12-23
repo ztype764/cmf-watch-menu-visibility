@@ -8,7 +8,8 @@ from . import package
 from .link import SYSTEM
 
 MAX_DATA = 128
-VIS_SLOT = 0xFD
+VIS_SLOT = 0xFA
+LEGACY_VIS_SLOT = 0xFD
 STUB_SLOT = 0xFE
 UI_SLOT = 0xFF
 INFO, BEGIN, DATA, END, DELETE, OTA_KEY = 0x90A0, 0x90A1, 0x90A2, 0x90A3, 0x90A4, 0x90A9
@@ -51,11 +52,15 @@ async def _call(s, c2: int, payload: bytes) -> bytes:
 
 
 async def detect_slot(s) -> int:
-    """Use slot 0xFD on merged wp2-stub firmware; only fall back to 0xFF on legacy standalone vis-stub."""
+    """Use slot 0xFA on merged wp2-stub firmware (falling back to 0xFD on <stub 15); 0xFF only on standalone vis-stub."""
     reply = await s.request(SYSTEM, INFO, bytes([VIS_SLOT]), INFO | 0xA000)
     if reply[:1] == bytes([Status.OK]):
         return VIS_SLOT
     st = await stub(s)
+    if st.version < 15:
+        legacy = await s.request(SYSTEM, INFO, bytes([LEGACY_VIS_SLOT]), INFO | 0xA000)
+        if legacy[:1] == bytes([Status.OK]):
+            return LEGACY_VIS_SLOT
     if st.version >= 2 or (st.abi_minor or 0) > 0:
         raise ValueError(
             f"watch runs wp2-stub v{st.version} without Menu Visibility support; run `wp2vis upgrade` first"
@@ -90,10 +95,30 @@ async def stub(s) -> Stub:
     return Stub(struct.unpack_from("<I", reply, 1)[0], reply[5])
 
 
+async def detect_app_slot(s, name: str | None = None) -> int:
+    """Return the existing slot holding `name` or the first empty app slot (0..7 or 0..15)."""
+    st = await stub(s)
+    slots = 16 if st.version >= 8 else 8
+    first_empty = None
+    for slot in range(slots):
+        hdr = await info(s, slot)
+        if hdr is None:
+            if first_empty is None:
+                first_empty = slot
+        elif name and hdr.name == name:
+            return slot
+    if first_empty is None:
+        raise ValueError(f"all {slots} app slots are full")
+    return first_empty
+
+
 async def install(s, data: bytes, slot: int | None = None) -> int:
-    package.parse(data)
+    pkg = package.parse(data)
     if slot is None:
-        slot = await detect_slot(s)
+        if pkg.kind == package.KIND_APP:
+            slot = await detect_app_slot(s, pkg.name)
+        else:
+            slot = await detect_slot(s)
     await upload(s, slot, data)
     return slot
 
